@@ -116,13 +116,26 @@ impl Ring {
 /// Where the mixer reads a deck from.
 pub(crate) trait Source: Send {
     fn pull(&mut self, max: usize, wait: Duration) -> Option<Chunk>;
+    /// Frames ready to pull now.
+    fn buffered(&self) -> usize {
+        usize::MAX
+    }
 }
 
 impl Source for Arc<Ring> {
     fn pull(&mut self, max: usize, wait: Duration) -> Option<Chunk> {
         self.pop(max, wait)
     }
+
+    fn buffered(&self) -> usize {
+        self.buffered_frames()
+    }
 }
+
+/// Deck B must have this much ready (from its entry point) before the mix may start.
+const B_READY_FRAMES: usize = 44_100 / 2;
+/// The longest the playing song is held on for a late deck B, in beats.
+const MAX_HOLD_BEATS: f64 = 16.0;
 
 /// Deck B's frames for the stretcher, from the planned entry point on.
 struct BFeed<'a> {
@@ -134,7 +147,9 @@ struct BFeed<'a> {
 impl Feed for BFeed<'_> {
     fn feed(&mut self, want: usize) -> Option<Vec<f32>> {
         loop {
-            let mut c = self.src.pull(want.max(256), Duration::from_millis(30))?;
+            // Never waits: this runs on the audio thread, and the mix starts only once deck B is
+            // buffered (a stall here would be a gap in the output).
+            let mut c = self.src.pull(want.max(256), Duration::ZERO)?;
             if !self.started {
                 if c.end_ms() <= self.entry_ms {
                     continue;
@@ -214,6 +229,8 @@ pub(crate) struct Report {
     pub done: bool,
     /// The plan could not run (A was past its start, A changed song): plan again.
     pub missed: bool,
+    /// How long the mix was put back for deck B (0: on time).
+    pub held_ms: f64,
 }
 
 /// One transition's worth of DSP state.
@@ -232,6 +249,8 @@ pub(crate) struct Engine {
     carry: Option<Chunk>,
     sb: Stretch,
     b_started: bool,
+    /// How far the mix has been put back (whole beats) because deck B wasn't buffered in time.
+    hold_ms: f64,
     a: Strip,
     b: Strip,
     echo: Echo,
@@ -241,6 +260,8 @@ pub(crate) struct Engine {
     /// Loop roll: the captured beat of A, how much of it is captured, the play position.
     loop_buf: Vec<f32>,
     loop_pos: usize,
+    /// Brake and spinback: the read position (frames) in `loop_buf`, once the move has begun.
+    vinyl_x: Option<f64>,
     post_frames: u64,
     join_done: usize,
 }
@@ -260,6 +281,7 @@ impl Default for Engine {
             carry: None,
             sb: Stretch::new(false),
             b_started: false,
+            hold_ms: 0.0,
             a: Strip::default(),
             b: Strip::default(),
             echo: Echo::default(),
@@ -268,6 +290,7 @@ impl Default for Engine {
             reverb_send: 0.0,
             loop_buf: Vec::new(),
             loop_pos: 0,
+            vinyl_x: None,
             post_frames: 0,
             join_done: 0,
         }
@@ -361,9 +384,11 @@ impl Engine {
             log::debug!("mixer: armed {} into {}", armed.a_track, armed.b_track);
             self.sb = Stretch::new(armed.key_lock);
             self.b_started = false;
+            self.hold_ms = 0.0;
             self.echo.set_delay_ms(armed.t.beat_ms * 0.5);
             self.loop_buf.clear();
             self.loop_pos = 0;
+            self.vinyl_x = None;
             self.reverb_send = 0.0;
             self.echo_send = 0.0;
             self.armed = Some(armed);
@@ -395,7 +420,8 @@ impl Engine {
         let Some(armed) = self.armed.as_ref() else { return 0 };
         let mut ms = armed.t.settle_ms;
         if armed.t.gain_db.abs() > 0.5 {
-            ms = ms.max(4_000.0);
+            // The bigger the level step, the slower the fader rides it out (9 dB: about 11 s).
+            ms = ms.max(4_000.0 + 800.0 * f64::from(armed.t.gain_db.abs()));
         }
         if armed.t.style == Style::EchoOut {
             ms = ms.max(armed.t.beat_ms * 8.0);
@@ -428,14 +454,14 @@ impl Engine {
         }
     }
 
-    /// The level match of the incoming song, easing to unity after the mix.
+    /// The level match of the incoming song, easing (in dB, smoothly) to unity after the mix.
     fn post_gain(&self) -> f32 {
-        let target = 10f32.powf(self.armed.as_ref().map_or(0.0, |x| x.t.gain_db) / 20.0);
+        let db = self.armed.as_ref().map_or(0.0, |x| x.t.gain_db);
         if self.phase == Phase::Mix {
-            return target;
+            return 10f32.powf(db / 20.0);
         }
         let k = (self.post_frames as f32 / self.settle_len_frames().max(1) as f32).min(1.0);
-        target + (1.0 - target) * k
+        10f32.powf(db * (1.0 - smooth(k)) / 20.0)
     }
 
     /// The incoming song's pitch ratio: shifted during the mix, easing back with its tempo after it.
@@ -535,7 +561,9 @@ impl Engine {
         self.report.a_pos_ms = chunk.end_ms();
         if let Some(armed) = self.armed.as_ref() {
             if *chunk.track == *armed.a_track {
-                let glide_start = armed.t.mix_start_ms - armed.t.pre_glide_ms;
+                // The stretcher takes over from the tempo glide or the effect window, whichever
+                // starts first (an effect on a plain cut has no glide before it).
+                let glide_start = armed.t.mix_start_ms - armed.t.pre_glide_ms.max(armed.t.fx_ms);
                 if chunk.pos_ms > armed.t.mix_start_ms + 250.0 {
                     self.reset();
                     self.report.missed = true;
@@ -560,8 +588,6 @@ impl Engine {
         const SUB: usize = 32;
         let mut abuf = [0.0f32; SUB * 2];
         let mut bbuf = [0.0f32; SUB * 2];
-        // The effect window before the mix, in the main player's time.
-        let fx_from = t.mix_start_ms - t.fx_ms;
         let loop_beat = ((t.beat_ms / t.a_speed.max(0.1)) * FRAMES_PER_MS) as usize;
         while out.len() < BLOCK * 2 {
             let speed_a = self.a_speed();
@@ -581,11 +607,25 @@ impl Engine {
                 break;
             }
             let a_src = self.a_src_ms();
-            if self.phase == Phase::Armed && a_src >= t.mix_start_ms - 0.01 {
-                self.phase = Phase::Mix;
+            // The mix start (put back while deck B was late) and the effect window before it.
+            let start = t.mix_start_ms + self.hold_ms;
+            let fx_from = start - t.fx_ms;
+            if self.phase == Phase::Armed && a_src >= start - 0.01 {
+                if self.b_started || b.buffered() >= B_READY_FRAMES || self.hold_ms >= MAX_HOLD_BEATS * t.beat_ms {
+                    self.phase = Phase::Mix;
+                } else {
+                    // Deck B isn't buffered yet (a slow load or seek): rather than a gap, the playing
+                    // song goes on another beat (a bar in a blend), staying on the grid.
+                    let step = if t.beats == 0 { t.beat_ms } else { 4.0 * t.beat_ms };
+                    if self.hold_ms == 0.0 {
+                        log::warn!("mixer: deck B not ready at the mix ({} frames), holding", b.buffered());
+                    }
+                    self.hold_ms += step.max(50.0);
+                    self.report.held_ms = self.hold_ms;
+                }
             }
             if self.phase == Phase::Mix {
-                let p = ((a_src - t.mix_start_ms) / t.length_ms.max(1.0)) as f32;
+                let p = ((a_src - start) / t.length_ms.max(1.0)) as f32;
                 if p >= 1.0 {
                     self.end_mix();
                     break;
@@ -612,7 +652,9 @@ impl Engine {
                             self.a.set(Fx { hp: 20.0 * 30f32.powf(smooth((q - 0.25) / 0.75)), ..Fx::FLAT });
                             self.reverb_send = 0.5 * smooth((q - 0.5) / 0.5);
                         }
-                        OutFx::Loop | OutFx::None => {}
+                        // A spinback rings out in reverb; a brake just stops.
+                        OutFx::Spinback => self.reverb_send = 0.6 * smooth((q - 0.5) / 0.5),
+                        OutFx::Loop | OutFx::Brake | OutFx::None => {}
                     }
                 }
             }
@@ -640,6 +682,31 @@ impl Engine {
                         f[c] = self.loop_buf[i * 2 + c] * (1.0 - fr) + self.loop_buf[j * 2 + c] * fr;
                     }
                     self.loop_pos += 1;
+                }
+            }
+            // Brake / spinback: the window's audio is kept as it plays; over its second half the
+            // output reads it back slowing to a stop (brake: the read falls behind what's kept), or
+            // backwards fast and slowing (spinback), fading as the record stops.
+            if t.fx.vinyl() && self.phase == Phase::Armed && a_src >= fx_from {
+                let kept = self.loop_buf.len() / 2;
+                self.loop_buf.extend_from_slice(&abuf);
+                let q = ((a_src - fx_from) / t.fx_ms.max(1.0)).clamp(0.0, 1.0);
+                if q >= 0.5 {
+                    let mut x = *self.vinyl_x.get_or_insert(kept as f64);
+                    let step_q = SUB as f64 / FRAMES_PER_MS / t.fx_ms.max(1.0) / 0.5 / SUB as f64;
+                    let mut q2 = (q - 0.5) / 0.5;
+                    for f in abuf.chunks_exact_mut(2) {
+                        let rate = if t.fx == OutFx::Brake { (1.0 - q2).powi(2) } else { -3.0 * (1.0 - q2) };
+                        let fade = if t.fx == OutFx::Brake { rate.sqrt() } else { 1.0 - q2 } as f32;
+                        let last = (self.loop_buf.len() / 2).saturating_sub(2) as f64;
+                        x = (x + rate).clamp(0.0, last);
+                        let (i, fr) = (x as usize, x.fract() as f32);
+                        for c in 0..2 {
+                            f[c] = (self.loop_buf[i * 2 + c] * (1.0 - fr) + self.loop_buf[(i + 1) * 2 + c] * fr) * fade;
+                        }
+                        q2 = (q2 + step_q).min(1.0);
+                    }
+                    self.vinyl_x = Some(x);
                 }
             }
             for i in 0..SUB {
@@ -1015,6 +1082,71 @@ mod tests {
             t.fx = fx;
             t.fx_ms = 1_000.0;
             assert!(run_with(t, "b").is_finite(), "{fx:?}");
+        }
+    }
+
+    /// A brake slows the playing song to a stop: its level falls away over the last beat, then B.
+    #[test]
+    fn a_brake_stops_the_record_before_the_cut() {
+        let mut t = plan(Style::Cut, 1.0, false);
+        (t.length_ms, t.pre_glide_ms, t.speed, t.a_speed) = (30.0, 0.0, 1.0, 1.0);
+        (t.fx, t.fx_ms) = (OutFx::Brake, 1_000.0);
+        let mut eng = Engine::default();
+        eng.arm(Armed { a_track: "a".into(), b_track: "b".into(), t, key_lock: false });
+        let mut a = Tone { track: "a".into(), pos_frames: 0, hz: 220.0, limit: u64::MAX };
+        let mut b = Tone { track: "b".into(), pos_frames: 0, hz: 330.0, limit: u64::MAX };
+        let mut out = Vec::new();
+        let mut all = Vec::new();
+        while eng.phase != Phase::Mix && eng.phase != Phase::Handoff && all.len() < 44_100 * 2 * 10 {
+            eng.render(&mut a, &mut b, &mut out);
+            all.extend_from_slice(&out);
+        }
+        // 2.0–2.5 s: full; 2.5–3.0 s braking, the last 100 ms near silent (cut at 3 s).
+        let peak = |from: f64, to: f64| all[(from * 88.2) as usize..(to * 88.2) as usize].iter().map(|v| v.abs()).fold(0.0, f32::max);
+        assert!(peak(2_100.0, 2_400.0) > 0.25 && peak(2_880.0, 2_980.0) < 0.1, "{} {}", peak(2_100.0, 2_400.0), peak(2_880.0, 2_980.0));
+    }
+
+    /// Deck B late (a slow load or seek): the cut waits on the beat with the playing song going on,
+    /// never a gap, and goes as soon as B is buffered.
+    #[test]
+    fn a_late_deck_b_holds_the_cut_without_a_gap() {
+        struct Late {
+            tone: Tone,
+            ready: bool,
+        }
+        impl Source for Late {
+            fn pull(&mut self, max: usize, w: Duration) -> Option<Chunk> {
+                if self.ready { self.tone.pull(max, w) } else { None }
+            }
+            fn buffered(&self) -> usize {
+                if self.ready { usize::MAX } else { 0 }
+            }
+        }
+        let mut t = plan(Style::Cut, 1.0, false);
+        t.length_ms = 30.0;
+        t.pre_glide_ms = 0.0;
+        t.speed = 1.0;
+        t.a_speed = 1.0;
+        let mut eng = Engine::default();
+        eng.arm(Armed { a_track: "a".into(), b_track: "b".into(), t, key_lock: false });
+        let mut a = Tone { track: "a".into(), pos_frames: 0, hz: 220.0, limit: u64::MAX };
+        let mut b = Late { tone: Tone { track: "b".into(), pos_frames: 0, hz: 330.0, limit: u64::MAX }, ready: false };
+        let mut out = Vec::new();
+        let mut all = Vec::new();
+        for i in 0..2_000 {
+            // B arrives a second after the planned cut (3 s).
+            b.ready = eng.a_src_ms() > 4_000.0;
+            eng.render(&mut a, &mut b, &mut out);
+            all.extend_from_slice(&out);
+            if eng.phase == Phase::Handoff || eng.phase == Phase::Settle {
+                assert!(eng.report.held_ms >= 1_000.0 && eng.report.held_ms % 500.0 == 0.0, "held {}", eng.report.held_ms);
+                // No silent stretch anywhere (20 ms windows).
+                for w in all.chunks(882 * 2) {
+                    assert!(w.iter().map(|v| v.abs()).fold(0.0, f32::max) > 0.05, "a gap in the output");
+                }
+                return;
+            }
+            assert!(i < 1_999, "never mixed: {:?}", eng.phase);
         }
     }
 

@@ -214,7 +214,11 @@ private fun SearchHome(
 ) {
     val gridState = rememberLazyGridState()
     val dragged by gridState.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(dragged) { if (dragged) onDrag() }
+    // Recent searches arrive after the browse tiles: the grid would hold the first tile in view and
+    // leave them above it, so it opens at the top until it's scrolled.
+    var scrolled by remember { mutableStateOf(false) }
+    LaunchedEffect(dragged) { if (dragged) { scrolled = true; onDrag() } }
+    LaunchedEffect(recent.isNotEmpty()) { if (!scrolled) gridState.scrollToItem(0) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
     val labels = BrowseCategories.associate { it.id to stringResource(it.label) }
 

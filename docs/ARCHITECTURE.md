@@ -857,6 +857,58 @@ User         {"username","displayName","images","product","country","explicitFil
   over mean tonal energy), attacks (struck mid-range notes per beat), brightness; `texture_mean`
   over the bars with bass. Song choice weighs it (0.14) and mixes meet where it agrees (cut entries,
   blend overlaps); a jump (synth wall into piano or mallets) is masked like clashing notes.
+* Analysis v5, vibe per bar (`VIBE`, absolute scales so songs compare): loudness, punch (90th
+  percentile of the kick band's flux), hats, harshness (power share above 2 kHz × its flatness),
+  busyness (hits per beat); `vibe_mean` over the bars with bass. `vibe_meet` scores where two
+  songs meet, rises costing 1.6× falls (unless the cut is a riser into a drop). It weighs in cut
+  entries (0.8), cut and blend fit (where the bass swaps), clash masking (< 0.4) and song choice
+  (`feel`, 0.12). The next song comes in at the playing song's local level (`gain_db`, −9…+4 dB)
+  and eases to its own in dB over 4 s + 0.8 s per dB. Each pick's reasons end with its grade:
+  smooth (quality ≥ 1.15), good (≥ 0.8) or rough (the best on hand).
+* No gap at a late deck B (patch 14): deck B is cued 30 s ahead (`CUE_LEAD_MS`); the mixer
+  starts a mix only once deck B has 0.5 s buffered (`B_READY_FRAMES`), else holds the playing song
+  a beat at a time (a bar in a blend; at most 16 beats, `Report::held_ms`), and deck B is pulled
+  without waiting on the audio thread (a 30 ms wait per 32-frame step was the gap).
+* Patch 15: **pre-screen and rings.** Every pool song's tempo and key comes from Spotify's
+  attributes (kept in `vibedj/attrs.json` for offline) or any older analysis (`store::sketch`).
+  `momentum_bpm` nudges the target tempo with the energy arc (±2 %); `ring_of` sorts songs into
+  ring 0 (within the playing song's reach, a Camelot step), 1 (a shared ramp, two steps) and 2.
+  Analysis goes ring by ring; `pick_from` plans the best 12 of ring 0 and widens only when no mix
+  there is good (quality ≥ 0.8). **Ramps:** about 1 % per 4 bars (8–32 bars); beyond the playing
+  song's reach (up to twice it) the next song comes in off its tempo (`speed`) and rides back
+  (`settle_ms`). **Sung lines:** pool vocal activity is fetched in batches; cut points include
+  each 8+ bar phrase's 4-bar line, and `mid_a`/`mid_b` penalize chopping a line or joining one.
+  **Mismatches** meet in sparse stretches, filter blends run up to 16 bars, and `Brake` /
+  `Spinback` (the window's own audio slowed to a stop or pulled back) make big jumps on purpose.
+  Fix: an effect on a cut with no tempo glide never ran (the stretcher took over only at the glide).
+* Patch 16: **long sets.** The decks keep the session they were made on (`DeckPlayer`); one whose
+  session died (a reconnect, which the hour-long token forces) or that was made offline is
+  rebuilt, and its failures no longer mark songs failed. Timeouts retry after an hour, unavailable
+  songs after a week. Replays skip the last `repeat_gap` songs (`no_repeat`, at most half the
+  pool), so a short playlist doesn't run dry; a route hop that can't be mixed falls back to the
+  usual pick. **Plan ahead** (`prefs.plan_ahead`, default on): once the next song is planned, its
+  own ring-0 songs are queued for analysis (`analysis_order`), and picks with analyzed songs to
+  mix into score above dead ends. **Sung intros:** a next song that opens on its vocal over little
+  bass comes in three quarters into the blend and keeps the old bassline until its drop.
+  The DJ screen grays out sources that can't mix now and says what it will mix from; the plan and
+  route show names and covers (looked up when the pool lacks them), the timeline colors each stage
+  (ramp, effect, bass cut, swap, settle) with a legend, and options explain themselves on a long
+  press. The search home opens on recent searches.
+* Patch 17: **trying harder before a rough mix.** When nothing in the length window beats rough,
+  `pick_from` plans the best few again with the window running toward the song's end
+  (`Prefs::stretch`), and takes that unless it's clearly worse; a rough plan (or a tempo-and-key
+  cut) is planned again with each song analyzed until deck B is cued. **Meeting in the middle:**
+  past a 3 % tempo gap each song takes half (the next one arrives already shifted, pitch with it
+  unless key lock), and its ride back is twice as gentle (1 % per 8 bars, up to 90 s).
+* Patch 18: **choosing what to mix, and a loop that can't get stuck.** This playlist and
+  Downloads each take picks (`DjPick`, kept in the Vibe DJ preferences): any playlists and albums
+  (library or search) or downloaded playlists, albums and songs, their songs taken in turn into
+  the pool. With nothing playing, Start plays a song from the pool first. `dj.history` gives the
+  set (the starting song included) for the tracklist and "Save set as playlist". `dj.start`
+  aborts any earlier loop instead of waiting on it (one stuck on a call that never answered after
+  the app sat paused left Stop and mixing dead); the loop's decks, mixer and analysis are handed
+  back by `Run`'s drop however it ends, decks are dropped off the loop, and the loop's calls to the
+  player time out after 8 s. Start gives up on a pool lookup after 20 s.
 * Downloaded collections with nothing in progress show `Available(done, missing)`; failed members
   are queued again at each daily sync (`retryFailedMembers`). Offline, a downloaded playlist,
   album or Liked Songs gives Vibe DJ its own songs; going offline or online rebuilds the pool.

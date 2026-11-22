@@ -57,10 +57,47 @@ pub(crate) fn put(uri: &str, analysis: Analysis) -> Arc<Analysis> {
     a
 }
 
-pub(crate) fn mark_failed(uri: &str) {
+/// A song's tempo and key from any analysis kept, even of an older version (they don't change
+/// between versions): a quick first guess before the song is analyzed again.
+pub(crate) fn sketch(uri: &str) -> Option<crate::catalog::mix::Attrs> {
+    #[derive(serde::Deserialize)]
+    struct Sketch {
+        bpm: f32,
+        key: u8,
+        minor: bool,
+    }
+    if let Some(a) = MEM.lock().peek(uri) {
+        return Some(crate::catalog::mix::Attrs { bpm: a.bpm, camelot: Some((super::analysis::camelot_number(a.key, a.minor), a.minor)) });
+    }
+    let bytes = std::fs::read(dir()?.join(format!("{}.json", stem(uri)))).ok()?;
+    let s: Sketch = serde_json::from_slice(&bytes).ok()?;
+    Some(crate::catalog::mix::Attrs { bpm: s.bpm, camelot: Some((super::analysis::camelot_number(s.key, s.minor), s.minor)) })
+}
+
+/// Spotify's tempo and key of songs, kept between sessions (`attrs.json`).
+pub(crate) fn load_attrs() -> Vec<(String, crate::catalog::mix::Attrs)> {
+    dir().and_then(|d| std::fs::read(d.join("attrs.json")).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+pub(crate) fn save_attrs(known: &[(String, crate::catalog::mix::Attrs)]) {
+    let Some(dir) = dir() else { return };
+    let write = || -> std::io::Result<()> {
+        std::fs::create_dir_all(&dir)?;
+        let tmp = dir.join("attrs.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(known).unwrap_or_default())?;
+        std::fs::rename(tmp, dir.join("attrs.json"))
+    };
+    if let Err(e) = write() {
+        log::warn!("vibe dj attrs: {e}");
+    }
+}
+
+/// `transient` (it timed out rather than being unavailable): tried again after an hour, not a week.
+pub(crate) fn mark_failed(uri: &str, transient: bool) {
     if let Some(dir) = dir() {
+        let at = crate::connect::now_ms() - if transient { RETRY_FAILED_MS - 3600 * 1000 } else { 0 };
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::fs::write(dir.join(format!("{}.failed", stem(uri))), crate::connect::now_ms().to_string());
+        let _ = std::fs::write(dir.join(format!("{}.failed", stem(uri))), at.to_string());
     }
 }
 

@@ -7,7 +7,11 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +26,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,8 +36,10 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -54,6 +61,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -79,10 +87,16 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.taehagen.spotifygood.model.PlaybackSource
+import com.taehagen.spotifygood.model.Track
+import com.taehagen.spotifygood.model.best
+import com.taehagen.spotifygood.ui.components.Artwork
 import com.taehagen.spotifygood.model.PlaybackStatus
 import com.taehagen.spotifygood.ui.components.rememberAppGraph
 import com.taehagen.spotifygood.ui.navigation.LocalAppNavigator
 import com.taehagen.spotifygood.ui.screens.library.contentPaddingWith
+import com.taehagen.spotifygood.vibedj.DjArc
+import com.taehagen.spotifygood.vibedj.DjFx
+import com.taehagen.spotifygood.vibedj.DjPick
 import com.taehagen.spotifygood.vibedj.DjPlan
 import com.taehagen.spotifygood.vibedj.DjPoolTrack
 import com.taehagen.spotifygood.vibedj.DjPrefs
@@ -90,6 +104,7 @@ import com.taehagen.spotifygood.vibedj.DjSource
 import com.taehagen.spotifygood.vibedj.DjState
 import com.taehagen.spotifygood.vibedj.DjStyle
 import com.taehagen.spotifygood.vibedj.DjTrack
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
@@ -109,6 +124,9 @@ fun VibeDjScreen(contentPadding: PaddingValues) {
     val prefs by repo.prefs.collectAsStateWithLifecycle()
     val source by repo.source.collectAsStateWithLifecycle()
     val starting by repo.starting.collectAsStateWithLifecycle()
+    val options by repo.sources.collectAsStateWithLifecycle()
+    val picks by repo.picks.collectAsStateWithLifecycle()
+    var choosing by remember { mutableStateOf<DjSource?>(null) }
     val playback by graph.events.playback.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var picking by remember { mutableStateOf(false) }
@@ -139,7 +157,8 @@ fun VibeDjScreen(contentPadding: PaddingValues) {
             if (state.active) {
                 item { MixCard(plan, state, position) }
                 item { NextCard(plan, state, repo::lockNext, repo::swapNext, repo::mixNow) }
-                item { TargetCard(state, plan) { picking = true } }
+                item { TargetCard(state) { picking = true } }
+                item { SetCard(state) }
                 item { StatusLine(state) }
             } else {
                 item {
@@ -151,23 +170,48 @@ fun VibeDjScreen(contentPadding: PaddingValues) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                         Text("Mix from", style = MaterialTheme.typography.titleSmall, modifier = Modifier.padding(top = 8.dp))
+                        // Sources that can't mix right now are grayed out; the line under them says
+                        // what will be mixed (and why, when the choice had to change).
+                        val can = { s: DjSource -> options.isEmpty() || options[s] != null }
+                        val effective = source.takeIf(can) ?: DjSource.entries.firstOrNull(can) ?: source
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             DjSource.entries.forEach { s ->
-                                val label = if (s == DjSource.CONTEXT && playback.context?.type == com.taehagen.spotifygood.model.ContextType.ALBUM) "This album" else s.label
-                                FilterChip(selected = s == source, onClick = { repo.setSource(s) }, label = { Text(label) })
+                                val n = picks[s.id].orEmpty().size
+                                val label = when {
+                                    s == DjSource.CONTEXT && n > 0 -> "Playlists ($n)"
+                                    s == DjSource.DOWNLOADS && n > 0 -> "Downloads ($n)"
+                                    s == DjSource.CONTEXT && playback.context?.type == com.taehagen.spotifygood.model.ContextType.ALBUM -> "This album"
+                                    else -> s.label
+                                }
+                                HelpChip(s == effective, label, (options[s] ?: "Not available now: ${s.unavailable}.") to null, can(s)) { repo.setSource(s) }
                             }
                         }
+                        // Or choose: any playlists and albums (library or search), or some downloads.
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = { choosing = DjSource.CONTEXT }) { Text("Choose playlists") }
+                            OutlinedButton(onClick = { choosing = DjSource.DOWNLOADS }) { Text("Choose downloads") }
+                        }
+                        val what = options[effective]?.replaceFirstChar { it.lowercase() }
+                        Text(
+                            when {
+                                what == null -> "Nothing to mix from yet: play a song."
+                                effective != source -> "${source.label} isn't available (${source.unavailable}), so it will mix $what."
+                                else -> "It will mix $what."
+                            },
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         Button(
                             onClick = { scope.launch { runCatching { repo.start() } } },
-                            enabled = !starting && !remote && playback.track?.isEpisode == false,
+                            enabled = !starting && !remote && what != null,
                             modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                         ) {
                             Icon(Icons.Rounded.GraphicEq, contentDescription = null)
                             Spacer(Modifier.width(8.dp))
                             Text(if (starting) "Gathering songs…" else "Start Vibe DJ")
                         }
-                        if (playback.track == null) Hint("Start a song first: Vibe DJ takes over from what's playing.")
-                        else if (playback.track?.isEpisode == true) Hint("Vibe DJ mixes music: play a song (a podcast has nothing to mix).")
+                        if (what != null && (playback.track == null || playback.track?.isEpisode == true)) {
+                            Text("Nothing playing: it starts with a song from these.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
                 }
             }
@@ -177,6 +221,123 @@ fun VibeDjScreen(contentPadding: PaddingValues) {
         }
     }
     if (picking) TargetSheet(onDismiss = { picking = false })
+    choosing?.let { PicksSheet(it) { choosing = null } }
+}
+
+/** The set so far (covers and names, the playing song last) and saving it as a playlist. */
+@Composable
+private fun SetCard(state: DjState) {
+    val repo = rememberAppGraph().vibeDj
+    val scope = rememberCoroutineScope()
+    var open by remember { mutableStateOf(false) }
+    var saved by remember { mutableStateOf<String?>(null) }
+    val set by produceState(emptyList<String>(), state.current) { value = repo.history() }
+    if (set.isEmpty()) return
+    Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("THE SET", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    Text("${set.size} song${if (set.size == 1) "" else "s"} · ${fmt(state.elapsedMs.toDouble())}", style = MaterialTheme.typography.bodySmall)
+                }
+                TextButton(onClick = { open = !open }) { Text(if (open) "Hide" else "Tracklist") }
+            }
+            if (open) {
+                val metas = rememberTracks(set)
+                set.forEachIndexed { i, uri ->
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text("${i + 1}", style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(20.dp))
+                        Artwork(metas[uri]?.album?.images?.best(64), null, Modifier.size(36.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(metas[uri]?.name ?: "…", maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = if (i == set.lastIndex) FontWeight.Bold else null)
+                            Text(metas[uri]?.artists?.firstOrNull()?.name.orEmpty(), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                        }
+                    }
+                }
+            }
+            OutlinedButton(onClick = {
+                scope.launch {
+                    val name = "Vibe DJ · " + java.text.SimpleDateFormat("MMM d, h:mm a", java.util.Locale.US).format(java.util.Date())
+                    saved = runCatching { repo.saveSet(name) }.getOrNull()?.let { "Saved as \"$name\" in your library" } ?: "Couldn't save the set"
+                }
+            }) { Text("Save set as playlist") }
+            saved?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        }
+    }
+}
+
+private fun kindLabel(kind: String) = when (kind) {
+    "playlist" -> "Playlist"
+    "album" -> "Album"
+    "collection" -> "Liked Songs"
+    else -> "Song"
+}
+
+/**
+ * Choosing what to mix from: playlists and albums (your library, or found by search; none: the
+ * playing one) or downloads (playlists, albums and single songs; none: every download).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PicksSheet(source: DjSource, onDismiss: () -> Unit) {
+    val repo = rememberAppGraph().vibeDj
+    val current by repo.picks.collectAsStateWithLifecycle()
+    var chosen by remember { mutableStateOf(current[source.id].orEmpty()) }
+    var query by remember { mutableStateOf("") }
+    val downloads = source == DjSource.DOWNLOADS
+    val base by produceState<List<DjPick>?>(null, source) { value = if (downloads) repo.downloadPicks() else repo.libraryPicks() }
+    val found by produceState<List<DjPick>?>(null, query) { value = null; if (!downloads && query.isNotBlank()) { delay(350); value = repo.searchPicks(query) } }
+    val shown = when {
+        downloads -> base?.filter { query.isBlank() || it.name.contains(query, true) || it.detail?.contains(query, true) == true }
+        // Chosen ones found by search stay in view above the library.
+        query.isBlank() -> base?.let { b -> chosen.filter { c -> b.none { it.uri == c.uri } } + b }
+        else -> found
+    }?.distinctBy { it.uri }
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(if (downloads) "Mix from downloads" else "Mix from playlists & albums", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                if (downloads) "Pick downloaded playlists, albums or songs. None picked: every download."
+                else "Pick any of your playlists and albums, or search for more. None picked: the one that's playing.",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            OutlinedTextField(
+                query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
+                placeholder = { Text(if (downloads) "Filter downloads" else "Search playlists and albums") },
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(if (chosen.isEmpty()) (if (downloads) "All downloads" else "The playing playlist") else "${chosen.size} chosen", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                if (chosen.isNotEmpty()) TextButton(onClick = { chosen = emptyList() }) { Text("Clear") }
+                Button(onClick = { repo.setPicks(source, chosen); onDismiss() }) { Text("Done") }
+            }
+        }
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 520.dp)) {
+            if (shown.isNullOrEmpty()) item {
+                Hint(
+                    when {
+                        shown == null -> if (query.isBlank()) "Loading…" else "Searching…"
+                        downloads -> "No downloads match."
+                        else -> "Nothing found."
+                    }
+                )
+            }
+            items(shown.orEmpty(), key = { it.uri }) { p ->
+                val on = chosen.any { it.uri == p.uri }
+                Row(
+                    Modifier.fillMaxWidth().clickable { chosen = if (on) chosen.filter { it.uri != p.uri } else chosen + p }.padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Artwork(p.image, null, Modifier.size(44.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(p.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(listOfNotNull(kindLabel(p.kind), p.detail).joinToString(" · "), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    }
+                    Checkbox(checked = on, onCheckedChange = null)
+                }
+            }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
 }
 
 @Composable
@@ -185,15 +346,50 @@ private fun Hint(text: String) {
 }
 
 @Composable
-private fun StatusLine(state: DjState) {
+private fun StatusLine(state: DjState) = Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
     val analysing = if (state.pending > 0 || state.analyzing != null) " · checking ${state.pending + if (state.analyzing != null) 1 else 0} songs" else ""
-    Hint("${state.status.ifEmpty { "Listening…" }}$analysing · ${state.poolSize} songs in the pool")
+    Hint("${state.status.ifEmpty { "Listening…" }}$analysing")
+    Hint("Mixing from: ${state.source?.name ?: "the pool"} · ${state.poolSize} songs")
+}
+
+/** Names and covers of these songs, looked up once (a pool song can come without its name). */
+@Composable
+private fun rememberTracks(uris: List<String>): Map<String, Track> {
+    val repo = rememberAppGraph().vibeDj
+    return produceState(emptyMap(), uris) { value = repo.tracks(uris) }.value
+}
+
+/** A song's name, looked up when the plan came without it (never its raw id). */
+@Composable
+private fun nameOf(track: DjTrack?): String =
+    track?.name?.ifEmpty { null } ?: track?.uri?.takeIf { it.isNotEmpty() }?.let { rememberTracks(listOf(it))[it]?.name } ?: ""
+
+/** A filter chip that explains itself on a long press: what it does and an example. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HelpChip(selected: Boolean, label: String, help: Pair<String, String?>?, enabled: Boolean = true, onClick: () -> Unit) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        FilterChip(selected = selected, onClick = onClick, label = { Text(label) }, enabled = enabled)
+        if (help != null && enabled) Box(Modifier.matchParentSize().combinedClickable(onClick = onClick, onLongClick = { open = true }))
+    }
+    if (open && help != null) AlertDialog(
+        onDismissRequest = { open = false },
+        confirmButton = { TextButton(onClick = { open = false }) { Text("Got it") } },
+        title = { Text(label) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(help.first)
+                help.second?.let { Text("Example: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+            }
+        },
+    )
 }
 
 private fun styleLabel(id: String) = if (id == "cut") "Cut" else DjStyle.of(id).label
 
 /** "Loop roll → " before the style, for a cut led in by an effect. */
-private fun fxLabel(id: String) = com.taehagen.spotifygood.vibedj.DjFx.entries.firstOrNull { it.id == id }?.let { "${it.label} → " }.orEmpty()
+private fun fxLabel(id: String) = DjFx.entries.firstOrNull { it.id == id }?.let { "${it.label} → " }.orEmpty()
 
 /** Gains of the current (A) and next (B) song at progress [p] of a mix, as the native mixer. */
 private fun gains(style: String, p: Float): Pair<Float, Float> {
@@ -232,11 +428,12 @@ private fun MixCard(plan: DjPlan?, state: DjState, position: Double) {
     ) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             val t = plan?.transition
+            val nextName = nameOf(plan?.next)
             val headline = when {
                 plan == null -> "Picking the next song…"
                 state.phase == "mix" -> "${styleLabel(t!!.style)} · ${(state.progress * 100).toInt()}%"
                 state.phase == "armed" -> "Matching ${if (t!!.aPitchSemitones != 0f) "tempo & key" else "tempo"} · ${fxLabel(t.fx)}${styleLabel(t.style)} in ${fmt(t.mixStartMs - position)}"
-                state.phase in setOf("settle", "handoff", "join", "glide") -> "Landing ${plan.next.name.ifEmpty { "the next song" }}"
+                state.phase in setOf("settle", "handoff", "join", "glide") -> "Landing ${nextName.ifEmpty { "the next song" }}"
                 else -> "${fxLabel(t!!.fx)}${styleLabel(t.style)} in ${fmt(t.mixStartMs - position)}"
             }
             Text(headline, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -270,13 +467,14 @@ private fun MixCard(plan: DjPlan?, state: DjState, position: Double) {
                 val laneH = size.height * 0.36f
                 val aTop = size.height * 0.08f
                 val bTop = aTop + laneH + size.height * 0.12f
-                // The overlap.
+                // What happens when, as colored bands (see the legend below).
                 val mx0 = xOf(mixStart)
                 val mx1 = max(xOf(mixEnd), mx0 + 3f)
-                drawRoundRect(
-                    Brush.horizontalGradient(listOf(accent.copy(alpha = 0.10f), second.copy(alpha = 0.22f)), mx0, mx1),
-                    Offset(mx0, 0f), Size(mx1 - mx0, size.height), CornerRadius(16f),
-                )
+                stages(t).forEach { st ->
+                    val x0 = xOf(st.from)
+                    val x1 = max(xOf(st.to), x0 + 3f)
+                    drawRoundRect(st.color.copy(alpha = 0.22f), Offset(x0, 0f), Size(x1 - x0, size.height), CornerRadius(12f))
+                }
                 lane(plan.current, { it.toDouble() }, aTop, laneH, xOf, accent, second, dim, until = mixEnd, from = null)
                 // B's time in A's: during the mix both play stretched, B's beats on A's.
                 val bAt = { ms: Long -> mixStart + (ms - t.entryMs) * t.aSpeed / t.speed }
@@ -293,10 +491,13 @@ private fun MixCard(plan: DjPlan?, state: DjState, position: Double) {
                 }
                 drawPath(pathA, Color.White.copy(alpha = 0.85f), style = Stroke(3f, cap = StrokeCap.Round))
                 drawPath(pathB, Color.White.copy(alpha = 0.85f), style = Stroke(3f, cap = StrokeCap.Round))
-                if (t.style == "bassSwap") {
-                    val sx = mx0 + (mx1 - mx0) * 0.5f
+                if (t.style == "bassSwap" || t.style == "filterSweep") {
+                    val sx = mx0 + (mx1 - mx0) * t.swapAt
                     drawLine(Color.White.copy(alpha = 0.5f), Offset(sx, aTop), Offset(sx, bTop + laneH), 2f)
-                    drawText(text, "BASS SWAP", Offset(sx + 4, aTop + laneH + 4), label)
+                    drawText(text, if (t.style == "bassSwap") "BASS SWAP" else "FILTER OPEN", Offset(sx + 4, aTop + laneH + 4), label)
+                } else if (t.style == "cut") {
+                    drawLine(Color.White.copy(alpha = 0.7f), Offset(mx0, aTop), Offset(mx0, bTop + laneH), 4f)
+                    drawText(text, "CUT", Offset(mx0 + 4, aTop + laneH + 4), label)
                 }
                 // Phrase labels.
                 plan.current.phrases.filter { it.kind != "body" }.forEach { ph ->
@@ -312,6 +513,15 @@ private fun MixCard(plan: DjPlan?, state: DjState, position: Double) {
                 drawLine(accent.copy(alpha = 0.25f * (1 - pulse)), Offset(px, 0f), Offset(px, size.height), 14f * (1 - pulse) + 4f)
                 drawLine(Color.White, Offset(px, 0f), Offset(px, size.height), 3f)
             }
+            if (t != null) FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                stages(t).forEach { st ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Canvas(Modifier.size(10.dp)) { drawCircle(st.color) }
+                        Spacer(Modifier.width(4.dp))
+                        Text("${st.label} ${fmt(st.to - st.from)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
             Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
                 TrackBadge(plan?.current, "Now")
                 if (plan?.current?.camelot != null && plan.next.camelot != null) {
@@ -320,6 +530,30 @@ private fun MixCard(plan: DjPlan?, state: DjState, position: Double) {
                 TrackBadge(plan?.next, "Next")
             }
         }
+    }
+}
+
+private class Stage(val label: String, val from: Double, val to: Double, val color: Color)
+
+/** The mix's stages in the playing song's time, each its own color: the tempo ramp, the effect,
+ *  the next song coming in (bass cut / filtered), the bass swapped (old song fading), the next
+ *  song settling to its own tempo. */
+private fun stages(t: com.taehagen.spotifygood.vibedj.DjTransition): List<Stage> {
+    val start = t.mixStartMs
+    val end = start + t.lengthMs
+    val swap = start + t.lengthMs * t.swapAt
+    return buildList {
+        if (t.preGlideMs >= 1_000 && (abs(t.aSpeed - 1) > 1e-3 || abs(t.speed - 1) > 1e-3)) add(Stage("Tempo ramp", start - t.preGlideMs, start, Color(0xFFFFB74D)))
+        if (t.fx != "none" && t.fxMs > 0) add(Stage(DjFx.entries.firstOrNull { it.id == t.fx }?.label ?: "Effect", start - t.fxMs, start, Color(0xFFE57373)))
+        when (t.style) {
+            "bassSwap", "filterSweep" -> {
+                add(Stage(if (t.style == "bassSwap") "Next in, bass cut" else "Next in, filtered", start, swap, Color(0xFF64B5F6)))
+                add(Stage("Bass swapped, old fades", swap, end, Color(0xFFBA68C8)))
+            }
+            "cut" -> {}
+            else -> add(Stage(if (t.style == "echoOut") "Echo out" else "Blend", start, end, Color(0xFF64B5F6)))
+        }
+        if (t.settleMs >= 1_000 && abs(t.speed - 1) > 1e-3) add(Stage("Settling tempo", end, end + t.settleMs, Color(0xFF81C784)))
     }
 }
 
@@ -356,7 +590,7 @@ private fun DrawScope.lane(
 private fun TrackBadge(track: DjTrack?, caption: String) {
     Column(Modifier.width(120.dp)) {
         Text(caption.uppercase(), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-        Text(track?.name?.ifEmpty { "—" } ?: "—", maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
+        Text(nameOf(track).ifEmpty { "—" }, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.Bold)
         val facts = listOfNotNull(track?.bpm?.let { "%.0f BPM".format(it) }, track?.camelot, track?.key).joinToString(" · ")
         Text(facts.ifEmpty { "analyzing…" }, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
@@ -394,8 +628,15 @@ private fun NextCard(planOrNull: DjPlan?, state: DjState, onLock: (String?) -> U
     Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text("UP NEXT", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-            Text(next.name.ifEmpty { next.uri }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (next.artist.isNotEmpty()) Text(next.artist, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val meta = rememberTracks(listOf(next.uri))[next.uri]
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Artwork(meta?.album?.images?.best(120), null, Modifier.size(48.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(next.name.ifEmpty { meta?.name ?: "Looking it up…" }, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    val artist = next.artist.ifEmpty { meta?.artists?.firstOrNull()?.name.orEmpty() }
+                    if (artist.isNotEmpty()) Text(artist, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
             if (plan.reasons.isNotEmpty()) Text("Why: " + plan.reasons.joinToString(" · "), style = MaterialTheme.typography.bodySmall)
             val locked = state.locked == next.uri
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -420,20 +661,39 @@ private fun NextCard(planOrNull: DjPlan?, state: DjState, onLock: (String?) -> U
 }
 
 @Composable
-private fun TargetCard(state: DjState, plan: DjPlan?, onPick: () -> Unit) {
+private fun TargetCard(state: DjState, onPick: () -> Unit) {
     val repo = rememberAppGraph().vibeDj
     Card(Modifier.fillMaxWidth().padding(horizontal = 16.dp), shape = RoundedCornerShape(20.dp)) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("GET TO A SONG", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
             val target = state.target
             if (target == null) {
                 Text("Pick a song and Vibe DJ finds a path of songs to get there.", style = MaterialTheme.typography.bodyMedium)
                 Button(onClick = onPick) { Text("Choose a song") }
             } else {
-                Text(if (target.asap) "As soon as possible" else "Seamless", fontWeight = FontWeight.Bold)
-                if (target.path.size > 1) {
-                    Text("${target.path.size - 1} song${if (target.path.size > 2) "s" else ""} away", style = MaterialTheme.typography.bodySmall)
-                    RouteDots(target.path.size, plan)
+                // The song chosen, how many mixes away, and the songs on the way (the path starts
+                // at the playing song).
+                val metas = rememberTracks((target.path + target.uri).distinct())
+                val song = metas[target.uri]
+                val hops = target.path.size - 1
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Artwork(song?.album?.images?.best(120), null, Modifier.size(56.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(song?.name ?: "Looking it up…", fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        song?.artists?.firstOrNull()?.let { Text(it.name, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        val way = when {
+                            hops < 1 -> "Finding a way there…"
+                            hops == 1 -> "1 transition: it's mixed in next"
+                            else -> "$hops transitions (${hops - 1} song${if (hops > 2) "s" else ""} on the way)"
+                        }
+                        Text("$way · ${if (target.asap) "as soon as possible" else "seamless"}", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                if (hops > 1) Row(Modifier.horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    target.path.forEachIndexed { i, uri ->
+                        if (i > 0) Text("→", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Artwork(metas[uri]?.album?.images?.best(64), metas[uri]?.name, Modifier.size(if (i == 0 || i == hops) 40.dp else 32.dp))
+                    }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = onPick) { Text("Change") }
@@ -441,22 +701,6 @@ private fun TargetCard(state: DjState, plan: DjPlan?, onPick: () -> Unit) {
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun RouteDots(count: Int, plan: DjPlan?) {
-    val accent = MaterialTheme.colorScheme.primary
-    val second = MaterialTheme.colorScheme.tertiary
-    Canvas(Modifier.fillMaxWidth().height(24.dp)) {
-        val n = count.coerceAtLeast(2)
-        val step = size.width / (n - 1)
-        drawLine(accent.copy(alpha = 0.4f), Offset(0f, size.height / 2), Offset(size.width, size.height / 2), 4f)
-        for (i in 0 until n) {
-            val c = lerp(accent, second, i / (n - 1f))
-            drawCircle(c, if (i == 0 || i == n - 1) 10f else 7f, Offset(i * step, size.height / 2))
-        }
-        if (plan == null) return@Canvas
     }
 }
 
@@ -498,10 +742,15 @@ private fun TargetSheet(onDismiss: () -> Unit) {
 private fun PrefsSection(prefs: DjPrefs, onChange: (DjPrefs) -> Unit) {
     Column(Modifier.padding(horizontal = 16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text("How it mixes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Text("Long-press an option to see what it does.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Text("Song length", style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("full" to "Full songs", "club" to "Club", "quick" to "Quick").forEach { (k, l) ->
-                FilterChip(selected = prefs.length.kind == k, onClick = { onChange(prefs.copy(length = prefs.length.copy(kind = k))) }, label = { Text(l) })
+            listOf(
+                Triple("full", "Full songs", "Each song plays nearly to its end before the mix." to "Album listening with smooth joins."),
+                Triple("club", "Club", "Mixes out partway through each song, like a club DJ (set the range below)." to "25–50%: the hook and a chorus, then on to the next."),
+                Triple("quick", "Quick", "Moves on within the first minute or so of each song." to "A fast-paced party mix that touches many songs."),
+            ).forEach { (k, l, help) ->
+                HelpChip(prefs.length.kind == k, l, help) { onChange(prefs.copy(length = prefs.length.copy(kind = k))) }
             }
         }
         if (prefs.length.kind == "club") {
@@ -514,8 +763,8 @@ private fun PrefsSection(prefs: DjPrefs, onChange: (DjPrefs) -> Unit) {
         }
         Text("Energy", style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("steady" to "Keep the vibe", "build" to "Build up", "journey" to "Warm up → peak → cool down", "peak" to "Peak time").forEach { (k, l) ->
-                FilterChip(selected = prefs.energyArc == k, onClick = { onChange(prefs.copy(energyArc = k)) }, label = { Text(l) })
+            DjArc.entries.forEach { a ->
+                HelpChip(prefs.energyArc == a.id, a.label, a.help) { onChange(prefs.copy(energyArc = a.id)) }
             }
         }
         if (prefs.energyArc == "journey" || prefs.energyArc == "build") {
@@ -526,23 +775,28 @@ private fun PrefsSection(prefs: DjPrefs, onChange: (DjPrefs) -> Unit) {
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             DjStyle.entries.forEach { s ->
                 val on = s.id in prefs.styles
-                FilterChip(selected = on, onClick = {
+                HelpChip(on, s.label, s.help) {
                     val next = if (on) prefs.styles - s.id else prefs.styles + s.id
                     if (next.isNotEmpty()) onChange(prefs.copy(styles = next))
-                }, label = { Text(s.label) })
+                }
             }
         }
         Text("Effects into the cut", style = MaterialTheme.typography.titleSmall)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            com.taehagen.spotifygood.vibedj.DjFx.entries.forEach { f ->
+            DjFx.entries.forEach { f ->
                 val on = f.id in prefs.fx
-                FilterChip(selected = on, onClick = { onChange(prefs.copy(fx = if (on) prefs.fx - f.id else prefs.fx + f.id)) }, label = { Text(f.label) })
+                HelpChip(on, f.label, f.help) { onChange(prefs.copy(fx = if (on) prefs.fx - f.id else prefs.fx + f.id)) }
             }
         }
         Text(
-            "Like a club DJ: the playing song eases to the next one's tempo, the next comes in on a phrase under its outro with its bass cut, and the basslines swap on the downbeat, so one bass plays at a time and two vocals never overlap. The mix lands where the two songs' notes agree; where vocals or notes would clash, or a drop calls for it, songs cut on the one instead, with a filter, echo, or a loop riser that pitches up into the next song.",
+            "Like a club DJ: the playing song eases to the next one's tempo, the next comes in on a phrase under its outro with its bass cut, and the basslines swap on the downbeat (at its drop when it opens on vocals), so one bass plays at a time and two vocals never overlap. Tempo changes are ridden slowly (both songs share a bigger one). The mix lands where the songs' notes, instruments and feel agree, between sung lines; where they'd clash, or a drop calls for it, songs cut on the one instead, with a filter, echo, loop riser, vinyl brake or spinback.",
             style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        Toggle(
+            "Plan ahead",
+            "Checks the songs that could follow the next one while it's still coming up, so a good mix is always ready (uses a little more data and battery)",
+            prefs.planAhead,
+        ) { onChange(prefs.copy(planAhead = it)) }
         Toggle("Harmonic mixing", "Prefer songs in compatible keys, and shift the playing song's pitch a semitone or two where they clash", prefs.harmonic) { onChange(prefs.copy(harmonic = it)) }
         Toggle(
             "Key lock",

@@ -54,7 +54,7 @@ impl Sink for DeckSink {
 
 /// Deck B.
 pub(crate) struct DeckB {
-    player: Arc<Player>,
+    player: player_host::DeckPlayer,
 }
 
 impl DeckB {
@@ -62,8 +62,13 @@ impl DeckB {
         let slot: Slot = Arc::new(Mutex::new(Weak::new()));
         let s = slot.clone();
         let player = player_host::new_deck_player(move || Box::new(DeckSink { slot: s }) as Box<dyn Sink>);
-        *slot.lock() = Arc::downgrade(&player);
+        *slot.lock() = Arc::downgrade(&player.player);
         Self { player }
+    }
+
+    /// See `DeckPlayer::stale`.
+    pub(crate) fn stale(&self) -> bool {
+        self.player.stale()
     }
 
     /// Loads `uri` a little before `entry_ms` and lets it fill ring B (the mixer drops what comes
@@ -134,7 +139,7 @@ impl Sink for AnalysisSink {
 
 /// The analysis deck: one track at a time.
 pub(crate) struct AnalysisDeck {
-    player: Arc<Player>,
+    player: player_host::DeckPlayer,
     analyzer: Arc<Mutex<Option<Analyzer>>>,
     cap: Arc<Mutex<f32>>,
     events: tokio::sync::mpsc::UnboundedReceiver<PlayerEvent>,
@@ -150,6 +155,11 @@ impl AnalysisDeck {
         Self { player, analyzer, cap, events }
     }
 
+    /// See `DeckPlayer::stale`.
+    pub(crate) fn stale(&self) -> bool {
+        self.player.stale()
+    }
+
     /// Analyses `uri` (stored in the cache); false if it can't be played or analyzed.
     /// `background`: uncapped (charging and idle); otherwise 20× real time at most.
     pub(crate) async fn analyze(&mut self, uri: &str, background: bool) -> bool {
@@ -159,12 +169,12 @@ impl AnalysisDeck {
         while self.events.try_recv().is_ok() {}
         self.player.load(id, true, 0);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(if background { 120 } else { 90 });
-        let ok = loop {
+        let (ok, unavailable) = loop {
             match tokio::time::timeout_at(deadline, self.events.recv()).await {
-                Ok(Some(PlayerEvent::EndOfTrack { .. })) => break true,
-                Ok(Some(PlayerEvent::Unavailable { .. })) => break false,
+                Ok(Some(PlayerEvent::EndOfTrack { .. })) => break (true, false),
+                Ok(Some(PlayerEvent::Unavailable { .. })) => break (false, true),
                 Ok(Some(_)) => continue,
-                Ok(None) | Err(_) => break false,
+                Ok(None) | Err(_) => break (false, false),
             }
         };
         self.player.stop();
@@ -181,7 +191,10 @@ impl AnalysisDeck {
                 true
             }
             None => {
-                store::mark_failed(uri);
+                // A dead session fails every song: not the song's fault (the caller makes a new deck).
+                if !self.player.stale() {
+                    store::mark_failed(uri, !unavailable);
+                }
                 false
             }
         }

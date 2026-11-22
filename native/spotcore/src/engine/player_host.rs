@@ -199,17 +199,42 @@ async fn get_or_create(rebind: Option<&Session>, settings: &EngineSettings) -> A
 /// A Player for Vibe DJ (deck B, the analysis deck) on the main Player's online session, or on a
 /// never-connected one with the explicit filter applied. It shares the process's audio keys and
 /// downloads (offline source) but not the main Player's events, sink or Connect state.
-pub(crate) fn new_deck_player<F>(sink: F) -> Arc<Player>
+pub(crate) fn new_deck_player<F>(sink: F) -> DeckPlayer
 where
     F: FnOnce() -> Box<dyn librespot_playback::audio_backend::Sink> + Send + 'static,
 {
     crate::offline::observe_audio_keys();
-    let session = BOUND.lock().clone().unwrap_or_else(|| {
+    let bound = BOUND.lock().clone();
+    let online = bound.is_some();
+    let session = bound.unwrap_or_else(|| {
         let session = Session::new(config::session_config(), None);
         apply_offline_filter(&session, &super::settings());
         session
     });
-    Player::new(config::player_config(&super::settings()), session, mixer_or_default().get_soft_volume(), sink)
+    let player = Player::new(config::player_config(&super::settings()), session.clone(), mixer_or_default().get_soft_volume(), sink);
+    DeckPlayer { player, session, online }
+}
+
+/// A deck's Player with the session it was made on.
+pub(crate) struct DeckPlayer {
+    pub(crate) player: Arc<Player>,
+    session: Session,
+    online: bool,
+}
+
+impl DeckPlayer {
+    /// Whether the deck can no longer stream: its player or session died (a reconnect, which an
+    /// hour-long token can force), or it was made offline and the app is online now.
+    pub(crate) fn stale(&self) -> bool {
+        self.player.is_invalid() || self.session.is_invalid() || (!self.online && BOUND.lock().as_ref().is_some_and(|s| !s.is_invalid()))
+    }
+}
+
+impl std::ops::Deref for DeckPlayer {
+    type Target = Arc<Player>;
+    fn deref(&self) -> &Arc<Player> {
+        &self.player
+    }
 }
 
 /// Binds `session` to the Player, creating it first if there is none (or it died).

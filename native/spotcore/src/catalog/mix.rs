@@ -225,6 +225,24 @@ pub(crate) async fn vocals(session: &Session, uri: &str) -> Option<Vocals> {
     v
 }
 
+/// The vocal activity of the songs not asked for yet, 100 to a request.
+pub(crate) async fn vocals_many(session: &Session, uris: &[String]) {
+    let missing: Vec<String> = {
+        let m = VOCALS.lock();
+        uris.iter().filter(|u| u.starts_with("spotify:track:") && !m.contains_key(*u)).cloned().collect()
+    };
+    for chunk in missing.chunks(100) {
+        let Ok(raw) = metadata::fetch_extension_raw(session, VOCAL_ACTIVITY, chunk).await else { return };
+        let mut m = VOCALS.lock();
+        if m.len() > 2_000 {
+            m.clear();
+        }
+        for u in chunk {
+            m.insert(u.clone(), raw.found.get(u).and_then(|b| parse_vocals(b)));
+        }
+    }
+}
+
 /// The cached vocal activity of `uri` (no request).
 pub(crate) fn vocals_cached(uri: &str) -> Option<Vocals> {
     VOCALS.lock().get(uri).cloned().flatten()
@@ -235,7 +253,7 @@ pub(crate) fn vocals_cached(uri: &str) -> Option<Vocals> {
 const AUDIO_ATTRIBUTES: i32 = 222;
 
 /// Spotify's own tempo and key of a song: enough to rank songs before they're analyzed.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Attrs {
     pub bpm: f32,
     /// Camelot number (1–12) and whether it's the minor (A) side.
@@ -273,6 +291,19 @@ pub(crate) async fn attributes(session: &Session, uris: &[String]) {
     for u in missing {
         let a = raw.found.get(&u).and_then(|b| parse_attrs(b));
         m.insert(u, a);
+    }
+}
+
+/// Every song's attributes known (to keep between sessions, for offline).
+pub(crate) fn attributes_snapshot() -> Vec<(String, Attrs)> {
+    ATTRS.lock().iter().filter_map(|(u, a)| Some((u.clone(), (*a)?))).collect()
+}
+
+/// Attributes kept from earlier sessions (what's asked for since wins).
+pub(crate) fn seed_attributes(known: Vec<(String, Attrs)>) {
+    let mut m = ATTRS.lock();
+    for (u, a) in known {
+        m.entry(u).or_insert(Some(a));
     }
 }
 

@@ -20,10 +20,22 @@ data class DjState(
     val target: DjTarget? = null,
     val locked: String? = null,
     val elapsedMs: Long = 0,
+    /** What the pool came from, as said when starting. */
+    val source: DjSourceInfo? = null,
 ) {
     val active get() = mode == "dj"
     val mixing get() = phase == "mix"
 }
+
+/**
+ * A playlist, album, Liked Songs or song chosen to mix from ([kind]: "playlist" | "album" |
+ * "collection" | "track"), with what the picker shows of it.
+ */
+@Serializable
+data class DjPick(val uri: String, val name: String, val kind: String, val image: String? = null, val detail: String? = null)
+
+@Serializable
+data class DjSourceInfo(val kind: String = "", val name: String? = null)
 
 @Serializable
 data class DjTarget(val uri: String, val asap: Boolean = false, val path: List<String> = emptyList())
@@ -65,6 +77,10 @@ data class DjTransition(
     val aPitchSemitones: Float = 0f,
     /** The effect into the mix: none | filter | reverb | echo | loop. */
     val fx: String = "none",
+    /** How long the effect leads in before the mix. */
+    val fxMs: Double = 0.0,
+    /** Blends: where the basslines trade (0–1 of the mix). */
+    val swapAt: Float = 0.5f,
 )
 
 /** `dj.plan`: the planned mix (null when none). */
@@ -94,36 +110,49 @@ data class DjPrefs(
     val maxTempoShift: Float = 0.08f,
     /** Effects the current song may lead into the cut with. */
     val fx: List<String> = DjFx.entries.map { it.id },
+    /** Analyze the songs that could follow the next one early, and avoid dead ends. */
+    val planAhead: Boolean = true,
 )
 
-enum class DjFx(val id: String, val label: String) {
-    FILTER("filter", "Filter sweep"),
-    REVERB("reverb", "Reverb build"),
-    ECHO("echo", "Echo out"),
-    LOOP("loop", "Loop roll"),
-    RISER("riser", "Loop riser"),
+/** [help]: what it does and an example (shown on a long press). */
+enum class DjFx(val id: String, val label: String, val help: Pair<String, String>) {
+    FILTER("filter", "Filter sweep", "A filter closes over the playing song so it thins out, then the next one hits on the downbeat." to "The old song goes muffled over two bars and the new chorus lands clean."),
+    REVERB("reverb", "Reverb build", "The last beats wash into a growing reverb, so the old song dissolves as the next one starts." to "A sung line trails off into a big hall as the next drop hits."),
+    ECHO("echo", "Echo out", "The last beat repeats and fades under the next song." to "\"…tonight, tonight, tonight\" echoes away while the new beat starts."),
+    LOOP("loop", "Loop roll", "The last beat repeats in shorter and shorter slices into the cut." to "A snare rolls 1/2 → 1/4 → 1/8 beat and the next song drops in."),
+    RISER("riser", "Loop riser", "A short slice loops while its pitch and volume rise, building tension into the next song's drop." to "Eight bars of a looped vocal climbing up before a festival-style drop."),
+    BRAKE("brake", "Vinyl brake", "The playing record slows to a stop like a turntable's stop button. Used when tempos are far apart or the energy steps down." to "A 128 BPM club track grinds to a halt and a 95 BPM hip-hop song starts."),
+    SPINBACK("spinback", "Spinback", "The record is spun backwards with a whoosh and the next song slams in. Used for jumps up in energy or tempo." to "A mellow R&B song spins back and a high-energy track kicks in."),
 }
 
 @Serializable
 data class DjPoolTrack(val uri: String, val name: String = "", val artist: String = "", val local: Boolean = false)
 
-enum class DjStyle(val id: String, val label: String) {
-    BASS_SWAP("bassSwap", "Bass swap"),
-    CROSSFADE("crossfade", "Blend"),
-    FILTER_SWEEP("filterSweep", "Filter sweep"),
-    ECHO_OUT("echoOut", "Echo out"),
-    CUT("cut", "Cut on the phrase");
+enum class DjStyle(val id: String, val label: String, val help: Pair<String, String>) {
+    BASS_SWAP("bassSwap", "Bass swap", "Both songs play together on the beat. The next song's bass stays cut until the swap, then the basslines trade on a downbeat, so only one bass plays at a time." to "The new song's vocal comes in over the old beat; at its drop, its bass takes over."),
+    CROSSFADE("crossfade", "Blend", "A beat-matched fade from one song into the next." to "Two house tracks overlap for 16 bars, one slowly giving way to the other."),
+    FILTER_SWEEP("filterSweep", "Filter sweep", "The next song rises from under a low-pass filter while the old one thins out. It hides notes and instruments that don't quite match." to "A piano track opens up underneath a synth track's last phrase."),
+    ECHO_OUT("echoOut", "Echo out", "The old song echoes out as the next one starts." to "The last line repeats and fades while the new intro plays."),
+    CUT("cut", "Cut on the phrase", "A clean switch on the first beat of a phrase, used where songs would clash or a drop calls for it." to "The chorus ends and the next song's drop hits on the one.");
 
     companion object {
         fun of(id: String) = entries.firstOrNull { it.id == id } ?: CROSSFADE
     }
 }
 
-enum class DjSource(val id: String, val label: String) {
-    CONTEXT("context", "This playlist"),
-    QUEUE("queue", "Queue"),
-    DOWNLOADS("downloads", "Downloads"),
-    RADIO("radio", "Spotify radio"),
+enum class DjSource(val id: String, val label: String, val unavailable: String) {
+    CONTEXT("context", "This playlist", "this song isn't playing from a playlist or album"),
+    QUEUE("queue", "Queue", "nothing is queued"),
+    DOWNLOADS("downloads", "Downloads", "no songs are downloaded"),
+    RADIO("radio", "Spotify radio", "it needs a connection"),
+}
+
+/** The energy arcs, with what each does and an example (long press). */
+enum class DjArc(val id: String, val label: String, val help: Pair<String, String>) {
+    STEADY("steady", "Keep the vibe", "Picks songs close to the energy of what's playing, so the room stays where it is." to "A dinner playlist stays mellow all night."),
+    BUILD("build", "Build up", "Raises the energy a little with each song over the session length." to "A 60-minute pregame starts relaxed and ends at full energy."),
+    JOURNEY("journey", "Warm up → peak → cool down", "Warms up, peaks 60% of the way through the session, then winds down." to "A 2-hour party: easy openers, the big tracks around 70 minutes in, softer songs to close."),
+    PEAK("peak", "Peak time", "Keeps the energy high the whole time with driving songs." to "A workout or a late-night dance floor."),
 }
 
 @Serializable

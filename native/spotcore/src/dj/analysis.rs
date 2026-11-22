@@ -24,7 +24,8 @@ const TAPS: usize = 31;
 /// 2: per-bar bass and lead (vocal / melody) activity, phrases aligned to the song's structure.
 /// 3: per-bar chroma (the notes playing), so mixes can meet on notes that agree.
 /// 4: per-bar texture (what kind of instruments: tonal, sustained, struck, bright).
-pub(crate) const VERSION: u32 = 4;
+/// 5: per-bar vibe (how loud, how hard the kick and hats hit, how harsh, how busy).
+pub(crate) const VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -96,6 +97,30 @@ pub(crate) struct Analysis {
     /// The texture of the song's body (its bars with bass in), for choosing songs.
     #[serde(default)]
     pub texture_mean: Vec<f32>,
+    /// Per bar, the drums' and mix's vibe ([`VIBE`] values, 0–255 each), base64.
+    #[serde(default)]
+    pub vibe: String,
+    /// The vibe of the song's body.
+    #[serde(default)]
+    pub vibe_mean: Vec<f32>,
+}
+
+/// How a bar feels, on scales that compare between songs (each 0–1): loudness (−50…−5 dBFS), punch
+/// (how hard the kick hits), hats (how hard the hats and snares hit), harshness (noisy energy above
+/// 2 kHz: distortion, crashes, bright claps) and busyness (hits per beat).
+pub(crate) const VIBE: usize = 5;
+
+/// How well two vibes meet (0–1): a quiet groove into a hard one hurts more than the reverse, and
+/// harshness and punch most. `lift`: the change is the point (a riser into the next song's drop),
+/// so going up costs less.
+pub(crate) fn vibe_meet(from: &[f32], to: &[f32], lift: bool) -> f32 {
+    const W: [f32; VIBE] = [1.0, 1.3, 1.1, 1.5, 0.8];
+    if from.len() < VIBE || to.len() < VIBE {
+        return 0.7;
+    }
+    let up = if lift { 1.0 } else { 1.6 };
+    let d: f32 = (0..VIBE).map(|i| W[i] * (to[i] - from[i]).abs() * if to[i] > from[i] { up } else { 1.0 }).sum::<f32>() / W.iter().sum::<f32>();
+    (1.0 - 2.2 * d).clamp(0.0, 1.0)
 }
 
 /// What a bar's instruments sound like, comparable between songs (each 0–1):
@@ -131,6 +156,16 @@ impl Analysis {
         let bytes = base64::engine::general_purpose::STANDARD_NO_PAD.decode(&self.texture).ok()?;
         let rows: Vec<&[u8]> = bytes.chunks_exact(TEXTURE).skip(bars.start).take(bars.len()).collect();
         (!rows.is_empty()).then(|| std::array::from_fn(|i| rows.iter().map(|r| f32::from(r[i]) / 255.0).sum::<f32>() / rows.len() as f32))
+    }
+
+    /// The mean vibe of `bars` (empty when unknown).
+    pub(crate) fn vibe_over(&self, bars: std::ops::Range<usize>) -> Vec<f32> {
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD_NO_PAD.decode(&self.vibe) else { return Vec::new() };
+        let rows: Vec<&[u8]> = bytes.chunks_exact(VIBE).skip(bars.start).take(bars.len()).collect();
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        (0..VIBE).map(|i| rows.iter().map(|r| f32::from(r[i]) / 255.0).sum::<f32>() / rows.len() as f32).collect()
     }
 
     /// Each bar's pitch-class profile (0–1), empty when unknown.
@@ -223,6 +258,8 @@ struct OnsetFrame {
     mid_flux: f32,
     /// Spectral centroid over Nyquist.
     bright: f32,
+    /// Share of the power above 2 kHz, times how noise-like it is there.
+    harsh: f32,
 }
 
 pub(crate) struct Analyzer {
@@ -388,7 +425,18 @@ impl Analyzer {
             let flatness = ((ln_sum / count).exp() / (pow_sum / count)).clamp(0.0, 1.0);
             let mid = pow_sum * (1.0 - flatness);
             let bright = c_num / c_den.max(1e-9) / self.on_mag.len() as f32;
-            self.frames.push(OnsetFrame { flux, low, high, rms, low_e, mid, tone: 1.0 - flatness, mid_flux: mid_flux / 103.0, bright });
+            // Above 2 kHz (bin 93): its share of the power, and its flatness (noise rather than tones).
+            let top = &self.on_mag[93..];
+            let (mut t_ln, mut t_pow) = (0.0f32, 0.0f32);
+            for m in top {
+                let p = m * m + 1e-12;
+                t_ln += p.ln();
+                t_pow += p;
+            }
+            let all: f32 = self.on_mag.iter().map(|m| m * m).sum::<f32>() + 1e-12;
+            let t_flat = ((t_ln / top.len() as f32).exp() / (t_pow / top.len() as f32)).clamp(0.0, 1.0);
+            let harsh = t_pow / all * (0.3 + 0.7 * t_flat);
+            self.frames.push(OnsetFrame { flux, low, high, rms, low_e, mid, tone: 1.0 - flatness, mid_flux: mid_flux / 103.0, bright, harsh });
             self.on_pos += ON_HOP;
         }
         while self.ch_pos + CH_N <= self.mono.len() {
@@ -567,6 +615,33 @@ impl Analyzer {
             }
             texture.extend(row.iter().map(|v| (v * 255.0).round() as u8));
         }
+        // Per bar: the vibe (see VIBE), each soft-scaled (x / (x + typical)) so nothing saturates.
+        let soft = |x: f32, k: f32| x / (x + k);
+        let pct = |v: &mut Vec<f32>, q: f32| -> f32 {
+            v.sort_by(f32::total_cmp);
+            v.get(((v.len() as f32 - 1.0) * q) as usize).copied().unwrap_or(0.0)
+        };
+        let mut vibe = Vec::with_capacity(intensity.len() * VIBE);
+        let mut vibe_body: Vec<[f32; VIBE]> = Vec::new();
+        for (i, t) in bars.iter().take(intensity.len()).enumerate() {
+            let (a, b) = (at(*t), at(t + bar_len).max(at(*t) + 1).min(n));
+            let span = &self.frames[a.min(n.saturating_sub(1))..b];
+            let len = span.len().max(1) as f32;
+            let rms = (span.iter().map(|f| f.rms * f.rms).sum::<f32>() / len).sqrt();
+            let loud = ((20.0 * rms.max(1e-6).log10() + 50.0) / 45.0).clamp(0.0, 1.0);
+            let punch = soft(pct(&mut span.iter().map(|f| f.low).collect(), 0.9), 4.0);
+            let hats = soft(pct(&mut span.iter().map(|f| f.high / 94.0).collect(), 0.9), 0.4);
+            let harsh = soft(span.iter().map(|f| f.harsh).sum::<f32>() / len, 0.012);
+            let mf = span.iter().map(|f| f.flux).sum::<f32>() / len;
+            let hits = span.windows(3).filter(|w| w[1].flux > w[0].flux && w[1].flux >= w[2].flux && w[1].flux > 1.4 * mf).count();
+            let busy = soft((hits as f64 / beats_per_bar) as f32, 1.5);
+            let row = [loud, punch, hats, harsh, busy];
+            if bass.get(i).is_some_and(|b| *b > 100) {
+                vibe_body.push(row);
+            }
+            vibe.extend(row.iter().map(|v| (v * 255.0).round() as u8));
+        }
+        let vibe_mean: Vec<f32> = if vibe_body.is_empty() { Vec::new() } else { (0..VIBE).map(|k| vibe_body.iter().map(|r| r[k]).sum::<f32>() / vibe_body.len() as f32).collect() };
         let texture_mean: Vec<f32> = if body.is_empty() { Vec::new() } else { (0..TEXTURE).map(|k| body.iter().map(|r| r[k]).sum::<f32>() / body.len() as f32).collect() };
         // Per bar: the notes playing (chroma frames averaged, the strongest pitch class 255).
         let cn = self.ch_frames.len();
@@ -621,6 +696,8 @@ impl Analyzer {
             chroma: base64::engine::general_purpose::STANDARD_NO_PAD.encode(chroma),
             texture: base64::engine::general_purpose::STANDARD_NO_PAD.encode(texture),
             texture_mean,
+            vibe: base64::engine::general_purpose::STANDARD_NO_PAD.encode(vibe),
+            vibe_mean,
         })
     }
 }
@@ -874,6 +951,30 @@ pub(crate) mod tests {
         out
     }
 
+    /// A groove with set drums: kick and hat levels, hats per beat, and drive (soft clipping).
+    pub(crate) fn groove(bpm: f64, seconds: f64, root_hz: f64, kick_g: f64, hat_g: f64, hats_per_beat: f64, drive: f64) -> Vec<f32> {
+        let n = (seconds * f64::from(RATE)) as usize;
+        let beat = 60.0 / bpm;
+        let mut out = Vec::with_capacity(n * 2);
+        let mut noise = 777u32;
+        for i in 0..n {
+            let t = i as f64 / f64::from(RATE);
+            let b = t / beat;
+            let ph = b.fract() * beat;
+            let kick = (std::f64::consts::TAU * 55.0 * ph).sin() * (-ph * 18.0).exp() * kick_g;
+            noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let sub = beat / hats_per_beat;
+            let hph = (t / sub + 0.5).fract() * sub;
+            let hat = (f64::from(noise >> 8) / f64::from(1u32 << 24) - 0.5) * (-hph * 60.0).exp() * hat_g;
+            let pad: f64 = [1.0, 1.189_207, 1.498_307].iter().map(|r| (std::f64::consts::TAU * root_hz * r * t).sin() * 0.12).sum();
+            let x = (kick * 0.8 + hat + pad) * 0.5;
+            let s = if drive > 0.0 { (x * (1.0 + drive)).tanh() / (1.0 + drive).tanh() } else { x } as f32;
+            out.push(s);
+            out.push(s);
+        }
+        out
+    }
+
     pub(crate) fn analyze(pcm: &[f32]) -> Analysis {
         let mut a = Analyzer::new();
         for chunk in pcm.chunks(4096) {
@@ -926,6 +1027,23 @@ pub(crate) mod tests {
             }
         }
         pcm
+    }
+
+    #[test]
+    fn tells_a_quiet_groove_from_a_hard_one() {
+        let quiet = analyze(&groove(124.0, 60.0, 220.0, 0.35, 0.12, 1.0, 0.0));
+        let same = analyze(&groove(124.0, 60.0, 196.0, 0.4, 0.14, 1.0, 0.0));
+        let hard = analyze(&groove(124.0, 60.0, 220.0, 1.0, 0.9, 4.0, 6.0));
+        let (q, s, h) = (quiet.vibe_over(8..24), same.vibe_over(8..24), hard.vibe_over(8..24));
+        eprintln!("quiet {q:?}\nsame {s:?}\nhard {h:?}");
+        for i in 1..VIBE {
+            assert!(h[i] > q[i], "{i}: quiet {q:?} hard {h:?}");
+        }
+        assert!(vibe_meet(&q, &s, false) > 0.8, "{}", vibe_meet(&q, &s, false));
+        assert!(vibe_meet(&q, &h, false) < 0.35, "{}", vibe_meet(&q, &h, false));
+        // Down hurts less than up; a deliberate lift less still.
+        assert!(vibe_meet(&h, &q, false) > vibe_meet(&q, &h, false));
+        assert!(vibe_meet(&q, &h, true) > vibe_meet(&q, &h, false));
     }
 
     #[test]

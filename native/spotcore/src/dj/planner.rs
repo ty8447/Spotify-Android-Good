@@ -61,6 +61,13 @@ pub(crate) struct Prefs {
     pub max_tempo_shift: f32,
     /// Effects the mixes may lead in with.
     pub fx: Vec<OutFx>,
+    /// Analyze the songs that could follow the next one while it's still ahead, and avoid picking
+    /// a song with nothing to mix into.
+    pub plan_ahead: bool,
+    /// Planning only: the mix-out window runs on toward the song's end (a better mix found by
+    /// letting the playing song go on).
+    #[serde(skip)]
+    pub stretch: bool,
 }
 
 impl Default for Prefs {
@@ -78,6 +85,8 @@ impl Default for Prefs {
             no_repeat: 50,
             max_tempo_shift: 0.08,
             fx: OutFx::ALL.to_vec(),
+            plan_ahead: true,
+            stretch: false,
         }
     }
 }
@@ -150,10 +159,20 @@ pub(crate) enum OutFx {
     /// Riser: a bar of the playing song loops, then rolls in halves to sixteenths while it pitches
     /// up and thins out, landing on the next song's downbeat (for a lift, or notes that clash).
     Riser,
+    /// Vinyl brake: the playing song slows to a stop over its last beat (a turntable's stop
+    /// button), then the next song on the one: for a jump in tempo or genre, or an energy drop.
+    Brake,
+    /// Spinback: the record pulled back fast over the last beat, then the next song's drop.
+    Spinback,
 }
 
 impl OutFx {
-    pub(crate) const ALL: [OutFx; 5] = [OutFx::Filter, OutFx::Reverb, OutFx::Echo, OutFx::Loop, OutFx::Riser];
+    pub(crate) const ALL: [OutFx; 7] = [OutFx::Filter, OutFx::Reverb, OutFx::Echo, OutFx::Loop, OutFx::Riser, OutFx::Brake, OutFx::Spinback];
+
+    /// Turntable moves: the playing song's own audio, slowed or reversed.
+    pub(crate) fn vinyl(self) -> bool {
+        matches!(self, OutFx::Brake | OutFx::Spinback)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -262,6 +281,7 @@ fn window(a: &Analysis, prefs: &Prefs, position_ms: f64, asap: bool) -> (f64, f6
         Length::Club { min, max } => (d * f64::from(min.min(max)), d * f64::from(max.max(min))),
         Length::Quick => (30_000.0f64.min(d * 0.3), 60_000.0f64.min(d * 0.6)),
     };
+    let to = if prefs.stretch { to.max((d * 0.9).min(end - 8_000.0)) } else { to };
     let soonest = position_ms + if asap { 6_000.0 } else { 12_000.0 };
     if asap {
         return (soonest, end);
@@ -293,8 +313,8 @@ pub(crate) fn plan(a: &Analysis, b: &Analysis, prefs: &Prefs, position_ms: f64, 
 ///   drop, into a break, or right after a momentary bass break), into the next song's drop or the
 ///   phrase that carries the energy on; most seamless when the drum patterns match. Tempos that
 ///   can't meet are echoed out. Effects only where they help (seasoning, not every mix).
-/// * The playing song eases to the next one's tempo (and key, where they clash) before the mix;
-///   the next song always plays as it is.
+/// * The playing song eases toward the next one's tempo (and key, where they clash) before the
+///   mix; past 3 % they meet in the middle, the next song coming in off its tempo and riding back.
 pub(crate) fn plan_with(
     a: &Analysis,
     b: &Analysis,
@@ -304,12 +324,27 @@ pub(crate) fn plan_with(
     vocals: (Option<&Vocals>, Option<&Vocals>),
 ) -> Option<(Transition, f32)> {
     let (speed, dev) = tempo_match(a.bpm, b.bpm);
-    let matchable = dev <= f64::from(prefs.max_tempo_shift);
-    let a_speed = if matchable { 1.0 / speed } else { 1.0 };
+    let max = f64::from(prefs.max_tempo_shift);
+    // A small change (up to 3 %) the playing song takes alone. A bigger one the two meet in the
+    // middle: the playing song ramps half way, and the next song is already that far off its own
+    // tempo (and pitch) when it comes in, then rides back to it slowly after the mix, so neither
+    // move is heard. Up to twice the playing song's reach; beyond, nothing is bent.
+    let matchable = dev <= 2.0 * max;
+    let total = (1.0 / speed).ln();
+    let a_speed = if !matchable {
+        1.0
+    } else if dev <= 0.03f64.min(max) {
+        1.0 / speed
+    } else {
+        (total.signum() * (total.abs() / 2.0).min((1.0 + max).ln())).exp()
+    };
+    let b_speed = if matchable { speed * a_speed } else { 1.0 };
     // Pitch of the current song: with key lock its own, else following its tempo (a turntable);
-    // a semitone or two more where that makes the keys meet (shifting A by s ~ B by -s).
+    // a semitone or two more where that makes the keys meet (shifting A by s ~ B by -s). The next
+    // song, when it's moved, follows its tempo the same way.
     let base = if prefs.key_lock || !matchable { 0.0 } else { 12.0 * a_speed.log2() };
-    let score_at = |s: f64| key_score(a, b, -(s.round() as i32));
+    let b_pitch = if prefs.key_lock { 0.0 } else { 12.0 * b_speed.log2() };
+    let score_at = |s: f64| key_score(a, b, -((s - b_pitch).round() as i32));
     let mut a_pitch = base;
     let mut keys = score_at(base);
     let mut extra = 0;
@@ -334,10 +369,29 @@ pub(crate) fn plan_with(
     let beat_ms = a_bar_ms / f64::from(meter);
     let (from, to) = window(a, prefs, position_ms, asap);
     let adjusting = (a_speed - 1.0).abs() > 0.0005 || a_pitch.abs() > 0.05;
-    let pre_glide = if adjusting { (8.0 * a_bar_ms).clamp(4_000.0, 16_000.0) } else { 0.0 };
+    // A DJ rides the pitch fader slowly: about 1 % per 4 bars (8 bars at least, 32 at most).
+    let ramp_bars = |factor: f64| if asap { 4.0 } else { (factor.ln().abs() / 0.01 * 4.0).clamp(8.0, 32.0) };
+    let pre_glide = if adjusting { (ramp_bars(a_speed) * a_bar_ms).clamp(4_000.0, 60_000.0) } else { 0.0 };
+    let b_bars_all = b.bar_times_ms();
+    let b_bar_ms = (b_bars_all[b_bars_all.len().max(2) - 1] - b_bars_all[0]) / (b_bars_all.len().max(2) - 1) as f64;
+    let b_beat_ms = b_bar_ms / f64::from(b.meter.max(1));
+    // The next song's ride back to its own tempo after the mix: twice as gentle (1 % per 8 bars,
+    // up to 64 bars), it's the song now playing.
+    let settle = if (b_speed - 1.0).abs() > 0.0005 { (2.0 * ramp_bars(b_speed) * b_bar_ms).clamp(8_000.0, 90_000.0) } else { 0.0 };
     let end = f64::from(a.audio_end_ms).min(f64::from(a.duration_ms));
-    // The riser came after the other effects: preferences saved before it follow the loop roll.
-    let fx_ok = |f: OutFx| prefs.fx.contains(&f) || (f == OutFx::Riser && prefs.fx.contains(&OutFx::Loop));
+    // The riser and the turntable moves came after the other effects: preferences saved before
+    // them follow the loop roll and the echo.
+    let fx_ok = |f: OutFx| {
+        prefs.fx.contains(&f) || (f == OutFx::Riser && prefs.fx.contains(&OutFx::Loop)) || (f.vinyl() && prefs.fx.contains(&OutFx::Echo))
+    };
+    // Sung lines (Spotify's vocal activity): a cut shouldn't chop the playing song's line mid-word,
+    // nor drop into the next song partway through one of its own. 0 clean … 1 mid-word.
+    let (va, vb) = (vocals.0.filter(|v| !v.prob.is_empty()), vocals.1.filter(|v| !v.prob.is_empty()));
+    let over = |x: f32| ((x - 0.35) / 0.45).clamp(0.0, 1.0);
+    let mid_a = |t: f64| va.map_or(0.0, |v| over(v.between(t - 0.5 * beat_ms, t + 0.5 * beat_ms)));
+    let mid_b = |entry: f64| vb.map_or(0.0, |v| over(v.between(entry - 0.75 * b_beat_ms, entry - 0.05 * b_beat_ms)));
+    // How sparse a stretch is (few hits): where songs that don't match meet least noticeably.
+    let sparse = |x: &Analysis, r: std::ops::Range<usize>| x.vibe_over(r).get(4).map_or(0.5, |busy| 1.0 - busy);
     // How well the notes meet (0–1; 0.6 unknown): bars of the playing song (as pitched) against
     // bars of the next. Pitch-class profiles correlated: the same notes agree, foreign ones clash.
     let (ca, cb) = (a.chroma_bars(), b.chroma_bars());
@@ -362,6 +416,17 @@ pub(crate) fn plan_with(
         let v = |x: &Analysis, r| x.texture_over(r).map_or_else(Vec::new, |t| t.to_vec());
         super::analysis::texture_similarity(&v(a, ar), &v(b, br))
     };
+    // How the songs feel where they meet (loudness, kick, hats, harshness, busyness): a quiet groove
+    // slammed into a hard one changes the room even when the notes and instruments agree.
+    let meet = |ar: std::ops::Range<usize>, br: std::ops::Range<usize>, lift: bool| {
+        super::analysis::vibe_meet(&a.vibe_over(ar), &b.vibe_over(br), lift)
+    };
+    // The level the next song comes in at: the playing song's level there (then easing to its own,
+    // as a DJ rides the fader), so a loud entry doesn't jump out of a quiet bar.
+    let local_gain = |ar: std::ops::Range<usize>, br: std::ops::Range<usize>| {
+        let (va, vb) = (a.vibe_over(ar), b.vibe_over(br));
+        if va.is_empty() || vb.is_empty() { (a.loudness_db - b.loudness_db).clamp(-6.0, 6.0) } else { ((va[0] - vb[0]) * 45.0).clamp(-9.0, 4.0) }
+    };
     let blend_ok = |s: Style| prefs.styles.contains(&s);
     // Leads per bar: Spotify's vocal activity where known, else the analysis' estimate.
     let lead = |x: &Analysis, bars: &[f64], v: Option<&Vocals>, bar: usize| -> f32 {
@@ -384,6 +449,13 @@ pub(crate) fn plan_with(
         .map_or(0, |p| p.start_bar as usize);
     let b_drop = b.phrases.iter().find(|p| p.kind == PhraseKind::Drop).map_or(b_main, |p| p.start_bar as usize);
     let b_starts: Vec<usize> = b.phrases.iter().map(|p| p.start_bar as usize).filter(|s| *s < b_bars.len()).collect();
+    // The next song opens on its vocal over little bass (lyrics before the drop): the playing
+    // song's bassline carries that intro and hands over only at the drop.
+    let b_sung_intro = b_main >= 4 && {
+        let r = b_main.saturating_sub(8)..b_main;
+        let n = r.len() as f32;
+        r.clone().map(b_lead).sum::<f32>() / n > 0.45 && r.map(|k| b.bass_at(k)).sum::<f32>() / n < 0.35
+    };
     let groove_sim = |a_bar: usize, b_bar: usize| cosine(&groove(a, phrase_at_bar(a, a_bar)), &groove(b, phrase_at_bar(b, b_bar))).clamp(0.0, 1.0);
     let lens: &[usize] = if asap {
         &[8]
@@ -398,10 +470,10 @@ pub(crate) fn plan_with(
         length_ms,
         beats: bars as u32 * meter,
         entry_ms,
-        speed: 1.0,
+        speed: b_speed,
         a_speed,
         pre_glide_ms: pre_glide,
-        settle_ms: 0.0,
+        settle_ms: settle,
         gain_db: (a.loudness_db - b.loudness_db).clamp(-6.0, 6.0),
         beat_ms,
         pitch_semitones: 0.0,
@@ -417,8 +489,18 @@ pub(crate) fn plan_with(
             *best = Some((t, q));
         }
     };
-    for p in &a.phrases {
-        let t_bar = p.start_bar as usize;
+    // Mix points: each phrase start, and halfway through 8+ bar phrases (cuts only): where a sung
+    // line may have ended when the phrase start falls mid-word.
+    let points: Vec<(usize, bool, PhraseKind)> = a
+        .phrases
+        .iter()
+        .flat_map(|p| {
+            let s = p.start_bar as usize;
+            let half = (p.bars >= 8).then_some((s + 4, false, p.kind));
+            std::iter::once((s, true, p.kind)).chain(half)
+        })
+        .collect();
+    for (t_bar, whole, next_kind) in points {
         let Some(&t) = a_bars.get(t_bar) else { continue };
         if t_bar == 0 || t < from || t > to || t > end - 2_000.0 {
             continue;
@@ -426,7 +508,6 @@ pub(crate) fn plan_with(
         if t - pre_glide < position_ms + if asap { 1_000.0 } else { 3_000.0 } {
             continue;
         }
-        let next_kind = p.kind;
         let prev_kind = a.phrase_of(t_bar - 1).map_or(PhraseKind::Body, |q| q.kind);
         let e_before = a.intensity_between(t - 4.0 * a_bar_ms, t);
         let e_after = a.intensity_between(t, t + 8.0 * a_bar_ms);
@@ -435,8 +516,8 @@ pub(crate) fn plan_with(
         // Later in the window is better for full songs; earlier for ASAP.
         let place = if asap { -((t - from) / 60_000.0) as f32 } else { ((t - from) / (to - from).max(1.0)) as f32 * 0.1 };
 
-        // 1. The EQ blend.
-        if matchable && (blend_ok(Style::BassSwap) || blend_ok(Style::FilterSweep)) {
+        // 1. The EQ blend (on phrase starts only).
+        if whole && matchable && (blend_ok(Style::BassSwap) || blend_ok(Style::FilterSweep)) {
             for &len in lens {
                 let filter = keys < 0.6 || !blend_ok(Style::BassSwap);
                 let len = if filter { len.min(8) } else { len };
@@ -446,12 +527,14 @@ pub(crate) fn plan_with(
                 let half = len / 2;
                 // The next song comes in at a phrase start so its bassline lands on a phrase
                 // downbeat inside the blend (at the latest as the blend ends: its intro under the
-                // current song's last phrase), as near halfway as it can.
+                // current song's last phrase), as near halfway as it can; three quarters in under
+                // a sung intro (more of it over the old bassline).
+                let want = if b_sung_intro { len * 3 / 4 } else { half };
                 let e = b_starts
                     .iter()
                     .copied()
                     .filter(|s| *s <= b_main && b_main - s <= len)
-                    .min_by_key(|s| (b_main - s).abs_diff(half))
+                    .min_by_key(|s| (b_main - s).abs_diff(want))
                     .unwrap_or(0);
                 let swap_rel = if b_main > e { ((b_main - e) / 4 * 4).clamp(4, len) } else { half.max(4) };
                 // One bass at all times: the next song has its bass at the swap.
@@ -469,11 +552,16 @@ pub(crate) fn plan_with(
                 // Notes that clash under a long EQ blend: only a short filter blend hides them.
                 let h = harmony(t_bar..t_bar + len, e..e + len);
                 let tx = texture(t_bar..t_bar + len, e..e + len);
-                let filter = filter || h < 0.4;
-                if filter && len > 8 {
+                let filter = filter || h < 0.4 || tx < 0.45;
+                // A filter blend hides clashing keys over 8 bars; different instruments or notes
+                // over up to 16 (the next song brought up from under a low-pass).
+                if filter && len > if keys < 0.6 { 8 } else { 16 } {
                     continue;
                 }
                 let gs = groove_sim(t_bar, e);
+                // Where the next song takes over (its bass in): the bars either side.
+                let at_swap = t_bar + swap_rel;
+                let jn = meet(at_swap.saturating_sub(2)..at_swap, e + swap_rel..e + swap_rel + 2, false);
                 let fit = 1.0
                     + if winding { 0.25 } else { 0.0 }
                     + if next_kind == PhraseKind::Drop { -0.45 } else { 0.0 }
@@ -481,7 +569,14 @@ pub(crate) fn plan_with(
                     + 0.2 * (keys - 0.7)
                     + 0.4 * (h - 0.6)
                     + 0.3 * (tx - 0.75)
+                    + 0.5 * (jn - 0.7)
+                    // Songs that don't quite match meet best in sparse stretches (a breakdown into an intro).
+                    + 0.3 * (1.0 - tx.min(jn)) * sparse(a, t_bar..t_bar + len) * sparse(b, e..e + len)
+                    // The playing song fading out mid-line, the next one coming in mid-line.
+                    - 0.3 * mid_a(t + len as f64 * a_bar_ms) - 0.2 * mid_b(b_bars[e])
                     - 0.5 * overlap
+                    // A sung intro over the old bassline right up to the drop.
+                    + if b_sung_intro && e + swap_rel == b_main { 0.1 + 0.15 * swap_rel as f32 / len as f32 } else { 0.0 }
                     + match len {
                         16 => 0.05,
                         32 if gs > 0.8 && keys > 0.8 => 0.1,
@@ -489,7 +584,8 @@ pub(crate) fn plan_with(
                         _ => 0.0,
                     };
                 let style = if filter { Style::FilterSweep } else { Style::BassSwap };
-                let t_out = mk(style, t, len as f64 * a_bar_ms, len, b_bars[e], OutFx::None, 0.0, swap_rel as f32 / len as f32);
+                let mut t_out = mk(style, t, len as f64 * a_bar_ms, len, b_bars[e], OutFx::None, 0.0, swap_rel as f32 / len as f32);
+                t_out.gain_db = local_gain(at_swap.saturating_sub(2)..at_swap, e + swap_rel..e + swap_rel + 2);
                 keep(t_out, fit + place, &mut best);
             }
         }
@@ -497,10 +593,17 @@ pub(crate) fn plan_with(
         // 2. The drop swap: a cut on the one.
         // Into the next song's drop after a high-energy section, else the phrase that carries the
         // energy on; either way where its first notes agree with the last ones playing.
+        // A momentary break (the bass out for the bar before) or a section closing: natural cuts.
+        let break_before = a.bass_at(t_bar - 1) < 0.3 && a.bass_at(t_bar.saturating_sub(3)) > 0.5;
+        // The bars that set the feel before the cut (before the break, when there is one).
+        let feel = if break_before { t_bar.saturating_sub(4)..t_bar - 1 } else { t_bar.saturating_sub(2)..t_bar };
         let entry_fit = |q: &super::analysis::Phrase| {
             let at = q.start_bar as usize;
             let energy = if e_before > 0.6 { if at == b_drop { 0.0 } else { 0.25 } } else { (f32::from(q.intensity) / 255.0 - (e_before + 0.05)).abs() };
-            0.5 * harmony(t_bar.saturating_sub(2)..t_bar, at..at + 2) + 0.4 * texture(t_bar.saturating_sub(4)..t_bar, at..at + 4) - 2.0 * energy
+            0.5 * harmony(t_bar.saturating_sub(2)..t_bar, at..at + 2) + 0.4 * texture(t_bar.saturating_sub(4)..t_bar, at..at + 4)
+                + 0.8 * meet(feel.clone(), at..at + 2, false)
+                - 0.5 * b_bars.get(at).map_or(0.0, |&ms| mid_b(ms))
+                - 2.0 * energy
         };
         let entry_bar = b
             .phrases
@@ -511,18 +614,32 @@ pub(crate) fn plan_with(
         let Some(&entry_ms) = b_bars.get(entry_bar) else { continue };
         let h = harmony(t_bar.saturating_sub(2)..t_bar, entry_bar..entry_bar + 2);
         let tx = texture(t_bar.saturating_sub(4)..t_bar, entry_bar..entry_bar + 4);
-        // Notes that clash, or a jump in instruments (a synth wall into a piano): masked.
-        let clash = h < 0.42 || tx < 0.45;
+        let jn = meet(feel.clone(), entry_bar..entry_bar + 2, false);
+        // Notes that clash, a jump in instruments (a synth wall into a piano) or in feel (a soft
+        // groove into a hard one): masked.
+        let clash = h < 0.42 || tx < 0.45 || jn < 0.4;
         let b_e = b.intensity_between(entry_ms, entry_ms + 8.0 * a_bar_ms);
-        // A momentary break (the bass out for the bar before) or a section closing: natural cuts.
-        let break_before = a.bass_at(t_bar - 1) < 0.3 && a.bass_at(t_bar.saturating_sub(3)) > 0.5;
         let closing = winding || prev_kind == PhraseKind::Drop;
         let gs = groove_sim(t_bar - 1, entry_bar);
         let lead_cut = a_lead(t_bar - 1) > 0.6 && b_lead(entry_bar) > 0.5;
         let intense = e_before > 0.65 && b_e > 0.6;
         let lift = b_e > e_before + 0.15;
         let fx = if !matchable {
-            if b_lead(entry_bar) < 0.4 && !clash && fx_ok(OutFx::Echo) { OutFx::Echo } else if fx_ok(OutFx::Filter) { OutFx::Filter } else { OutFx::None }
+            // Too far apart in tempo to ride: a turntable move or an echo makes the jump on purpose.
+            if b_e > e_before + 0.1 && fx_ok(OutFx::Spinback) {
+                OutFx::Spinback
+            } else if e_before > b_e + 0.15 && fx_ok(OutFx::Brake) {
+                OutFx::Brake
+            } else if b_lead(entry_bar) < 0.4 && !clash && fx_ok(OutFx::Echo) {
+                OutFx::Echo
+            } else if fx_ok(OutFx::Filter) {
+                OutFx::Filter
+            } else {
+                OutFx::None
+            }
+        } else if jn < 0.3 && e_before > b_e + 0.25 && fx_ok(OutFx::Brake) {
+            // A hard section into a soft one that doesn't meet: the record stops, the next one starts.
+            OutFx::Brake
         } else if (clash || (lift && entry_bar == b_drop)) && b_e + 0.05 >= e_before && fx_ok(OutFx::Riser) {
             // A riser makes the change of notes the build-up; it lands on the next song's one.
             OutFx::Riser
@@ -541,6 +658,7 @@ pub(crate) fn plan_with(
             OutFx::Loop => a_bar_ms,
             OutFx::Filter | OutFx::Reverb => 2.0 * a_bar_ms,
             OutFx::Riser => 4.0 * a_bar_ms,
+            OutFx::Brake | OutFx::Spinback => 2.0 * beat_ms,
         };
         let fit = 0.8
             + if closing { 0.15 } else { -0.1 }
@@ -549,14 +667,24 @@ pub(crate) fn plan_with(
             + 0.1 * (keys - 0.7)
             + 0.35 * (h - 0.6) * if fx == OutFx::None { 1.0 } else { 0.5 }
             + 0.4 * (tx - 0.75)
+            // A deliberate lift (the riser into the drop) may go up; anything else should meet.
+            + 0.6 * (meet(feel.clone(), entry_bar..entry_bar + 2, fx == OutFx::Riser) - 0.7)
             - if e_before < 0.4 && b_e < 0.4 { 0.25 } else { 0.0 }
-            + if !matchable { 0.2 } else { 0.0 };
-        keep(mk(Style::Cut, t, 30.0, 0, entry_ms, fx, fx_ms, 0.5), fit + place, &mut best);
+            + if !matchable { 0.2 } else { 0.0 }
+            // Mid-word cuts: the playing song's line chopped, or the next one's joined partway.
+            - 0.6 * mid_a(t).max(mid_b(entry_ms))
+            // Halfway through a phrase is less natural than its start (worth it after a sung line).
+            - if whole { 0.0 } else { 0.12 }
+            + 0.2 * (1.0 - tx.min(jn)) * sparse(a, feel.clone()) * sparse(b, entry_bar..entry_bar + 2);
+        let mut t_cut = mk(Style::Cut, t, 30.0, 0, entry_ms, fx, fx_ms, 0.5);
+        t_cut.gain_db = local_gain(feel.clone(), entry_bar..entry_bar + 2);
+        keep(t_cut, fit + place, &mut best);
     }
     best.or_else(|| {
         // No phrase start left (played in late, or past the window): a cut on the next 4-bar line
         // of the phrase grid, the playing song at its own tempo and key, echoing out where allowed.
-        let soonest = position_ms + if asap { 1_500.0 } else { 3_000.0 };
+        // Far enough ahead for deck B to load and seek (the mixer holds on a beat at a time if not).
+        let soonest = position_ms + if asap { 4_000.0 } else { 6_000.0 };
         let on_line = |i: usize| a.phrase_of(i).is_none_or(|p| (i - p.start_bar as usize) % 4 == 0);
         let ahead = || (1..a_bars.len()).filter(|&i| a_bars[i] >= soonest && a_bars[i] <= end - 1_000.0);
         let bar = ahead().find(|&i| on_line(i)).or_else(|| ahead().next())?;
@@ -590,8 +718,10 @@ pub(crate) fn score(a: &Analysis, b: &Analysis, prefs: &Prefs, target_energy: f3
     let key_w = if prefs.harmonic { 0.22 } else { 0.05 };
     // The kind of instruments (synth pads against piano or mallets): a change of mood if it jumps.
     let texture = super::analysis::texture_similarity(&a.texture_mean, &b.texture_mean);
-    let total = 0.28 * tempo + key_w * keys + 0.15 * energy + 0.06 * timbre + 0.14 * texture + groove_w * groove + 0.08 * intro;
-    let score = total / (0.71 + groove_w + key_w);
+    // And the feel of the body: as soft or as hard-hitting (either way round).
+    let feel = super::analysis::vibe_meet(&a.vibe_mean, &b.vibe_mean, true).min(super::analysis::vibe_meet(&b.vibe_mean, &a.vibe_mean, true));
+    let total = 0.28 * tempo + key_w * keys + 0.15 * energy + 0.06 * timbre + 0.14 * texture + 0.12 * feel + groove_w * groove + 0.08 * intro;
+    let score = total / (0.83 + groove_w + key_w);
     let mut reasons = Vec::new();
     if tempo > 0.8 {
         reasons.push(format!("{:.0} → {:.0} BPM", a.bpm, b.bpm));
@@ -604,6 +734,9 @@ pub(crate) fn score(a: &Analysis, b: &Analysis, prefs: &Prefs, target_energy: f3
     }
     if intro > 0.85 {
         reasons.push("clean intro to mix over".into());
+    }
+    if feel > 0.85 {
+        reasons.push("same feel".into());
     }
     if texture > 0.88 {
         reasons.push("same kind of instruments".into());
@@ -637,17 +770,58 @@ pub(crate) fn quick_score(a_bpm: f32, a_camelot: Option<(u8, bool)>, b: crate::c
     0.6 * tempo + 0.4 * keys
 }
 
-/// How many of the best-sounding songs get a full mix plan (the slow part) per pick.
+/// How many of the best-sounding songs get a full mix plan (the slow part) per ring.
 const PLAN_TOP: usize = 12;
+
+/// The tempo the set is heading for: where the energy arc wants more, a touch faster (up to 2 %);
+/// where it wants less, slower; steady, the playing song's own.
+pub(crate) fn momentum_bpm(a: &Analysis, prefs: &Prefs, progress: f32) -> f32 {
+    let now = body_energy(a);
+    let want = target_energy(prefs.energy_arc, progress, now);
+    a.bpm * (1.0 + 0.1 * (want - now).clamp(-0.2, 0.2))
+}
+
+/// Search rings around the playing song, from its tempo and key alone (Spotify's or analyzed):
+/// 0 within the playing song's reach and a Camelot step; 1 within a shared ramp (both songs move)
+/// and two steps; 2 everything else. Picks look in ring 0 first and widen only when nothing there
+/// mixes well.
+pub(crate) fn ring_of(a_bpm: f32, a_camelot: Option<(u8, bool)>, b: crate::catalog::mix::Attrs, prefs: &Prefs) -> u8 {
+    let (_, dev) = tempo_match(a_bpm, b.bpm);
+    let max = f64::from(prefs.max_tempo_shift);
+    let steps = match (a_camelot, b.camelot) {
+        (Some((na, ma)), Some((nb, mb))) => {
+            let d = (i32::from(na) - i32::from(nb)).rem_euclid(12).min((i32::from(nb) - i32::from(na)).rem_euclid(12));
+            d + i32::from(ma != mb && d > 0)
+        }
+        _ => 1,
+    };
+    if dev <= max && steps <= 1 {
+        0
+    } else if dev <= 2.0 * max && steps <= 2 {
+        1
+    } else {
+        2
+    }
+}
+
+fn attrs_of(a: &Analysis) -> crate::catalog::mix::Attrs {
+    crate::catalog::mix::Attrs { bpm: a.bpm, camelot: Some((super::analysis::camelot_number(a.key, a.minor), a.minor)) }
+}
 
 /// The best next song from `pool` (only analyzed candidates can be mixed).
 pub(crate) fn pick_next(ctx: &Context, pool: &[Candidate], prefs: &Prefs) -> Option<Pick> {
     let a = ctx.current.analysis.as_ref()?;
     // Never a song already played this session; only when the pool has nothing else left, the
-    // ones not heard in the last `no_repeat` songs.
+    // ones not heard in the last `no_repeat` songs (at most half the pool: a long set on a short
+    // playlist would otherwise run out of songs).
     let played: HashSet<&str> = ctx.history.iter().map(String::as_str).collect();
-    let recent: HashSet<&str> = ctx.history.iter().rev().take(prefs.no_repeat.max(1)).map(String::as_str).collect();
+    let recent: HashSet<&str> = ctx.history.iter().rev().take(repeat_gap(prefs, pool.len())).map(String::as_str).collect();
     pick_from(ctx, pool, prefs, a, &played).or_else(|| pick_from(ctx, pool, prefs, a, &recent))
+}
+
+/// How many of the last songs a replay skips: `no_repeat`, at most half the pool.
+pub(crate) fn repeat_gap(prefs: &Prefs, pool: usize) -> usize {
+    prefs.no_repeat.min(pool / 2).max(1)
 }
 
 fn pick_from(ctx: &Context, pool: &[Candidate], prefs: &Prefs, a: &Arc<Analysis>, exclude: &HashSet<&str>) -> Option<Pick> {
@@ -668,16 +842,58 @@ fn pick_from(ctx: &Context, pool: &[Candidate], prefs: &Prefs, a: &Arc<Analysis>
         .collect();
     ranked.sort_by(|x, y| y.2.total_cmp(&x.2));
     let va = crate::catalog::mix::vocals_cached(&ctx.current.uri);
-    ranked
-        .into_iter()
-        .take(PLAN_TOP)
-        .filter_map(|(c, b, s, reasons)| {
-            let vb = crate::catalog::mix::vocals_cached(&c.uri);
-            let (transition, quality) = plan_with(a, b, prefs, ctx.position_ms, ctx.asap, (va.as_ref(), vb.as_ref()))?;
-            // How well the mix itself works (phrases, notes meeting, no clashes) counts toward the pick.
-            Some(Pick { uri: c.uri.clone(), score: s + 0.12 * quality.min(1.5), transition, reasons })
-        })
-        .max_by(|x, y| x.score.total_cmp(&y.score))
+    // Ring by ring (see `ring_of`, around where the set is heading): the best few of each get a
+    // full plan; a good mix ends the search, else it widens. The best found anywhere stands.
+    let (bpm, cam) = (momentum_bpm(a, prefs, ctx.session_progress), attrs_of(a).camelot);
+    let eval = |c: &Candidate, b: &Arc<Analysis>, s: f32, reasons: &[String], prefs: &Prefs| -> Option<(Pick, f32)> {
+        let vb = crate::catalog::mix::vocals_cached(&c.uri);
+        let (transition, quality) = plan_with(a, b, prefs, ctx.position_ms, ctx.asap, (va.as_ref(), vb.as_ref()))?;
+        // How well the mix itself works (phrases, notes, instruments, feel and vocals meeting,
+        // no clashes) counts toward the pick, and is said: a rough one is the best on hand.
+        let mut reasons = reasons.to_vec();
+        reasons.push(match quality { q if q >= 1.15 => "smooth mix", q if q >= 0.8 => "good mix", _ => "rough mix: best on hand" }.into());
+        // Planning ahead: a song with analyzed songs to mix into next (a few within its reach)
+        // over a dead end.
+        let onward = if prefs.plan_ahead {
+            let (bb, bc) = (b.bpm, attrs_of(b).camelot);
+            let near = pool.iter().filter(|x| x.uri != c.uri && x.uri != ctx.current.uri && !exclude.contains(x.uri.as_str()));
+            0.06 * (near.filter_map(|x| x.analysis.as_ref()).filter(|x| ring_of(bb, bc, attrs_of(x), prefs) == 0).take(3).count() as f32 / 3.0 - 1.0)
+        } else {
+            0.0
+        };
+        Some((Pick { uri: c.uri.clone(), score: s + 0.12 * quality.min(1.5) + onward, transition, reasons }, quality))
+    };
+    let better = |best: &Option<(Pick, f32)>, p: &(Pick, f32)| best.as_ref().is_none_or(|b| p.0.score > b.0.score);
+    let mut best: Option<(Pick, f32)> = None;
+    for ring in 0..=2u8 {
+        for (c, b, s, reasons) in ranked.iter().filter(|x| ring_of(bpm, cam, attrs_of(x.1), prefs) == ring).take(PLAN_TOP) {
+            if let Some(p) = eval(c, b, *s, reasons, prefs).filter(|p| better(&best, p)) {
+                best = Some(p);
+            }
+        }
+        if best.as_ref().is_some_and(|b| b.1 >= 0.8) {
+            return best.map(|b| b.0);
+        }
+    }
+    // Nothing better than rough in the window: rather than settle, let the playing song go on
+    // toward its end for a better meeting point (the best few songs again). A later rough mix
+    // still beats an early one: the search keeps going as songs are analyzed (see `dj::run`).
+    if !ctx.asap {
+        let stretched = Prefs { stretch: true, ..prefs.clone() };
+        let mut late: Option<(Pick, f32)> = None;
+        for (c, b, s, reasons) in ranked.iter().take(PLAN_TOP) {
+            if let Some(p) = eval(c, b, *s, reasons, &stretched).filter(|p| better(&late, p)) {
+                late = Some(p);
+            }
+        }
+        if let Some(mut l) = late.filter(|l| best.as_ref().is_none_or(|b| l.1 >= b.1 - 0.05)) {
+            if l.1 >= 0.8 {
+                l.0.reasons.push("plays on for a better mix".into());
+            }
+            best = Some(l);
+        }
+    }
+    best.map(|b| b.0)
 }
 
 /// The songs to play from `from` to reach `target` (both included). `asap` keeps it short (few
@@ -804,6 +1020,93 @@ mod tests {
         // B's bass is in by the swap (one bass at all times).
         assert!(bb.bass_at(j + swap_bar.round() as usize) >= 0.3);
         assert_eq!(t.speed, 1.0);
+    }
+
+    #[test]
+    fn a_soft_groove_goes_to_a_soft_one() {
+        use super::super::analysis::tests::groove;
+        let mk = |uri: &str, kick: f64, hat: f64, per: f64, drive: f64| {
+            let a = analyze(&groove(124.0, 120.0, 220.0, kick, hat, per, drive));
+            Candidate { uri: uri.into(), name: uri.into(), artist: uri.into(), analysis: Some(Arc::new(a)) }
+        };
+        let a = mk("a", 0.35, 0.12, 1.0, 0.0);
+        let pool = vec![mk("hard", 1.0, 0.9, 4.0, 6.0), mk("soft", 0.4, 0.14, 1.0, 0.0)];
+        let ctx = Context { current: &a, position_ms: 0.0, history: &[], recent_artists: &[], session_progress: 0.3, asap: false };
+        let pick = pick_next(&ctx, &pool, &Prefs::default()).expect("pick");
+        assert_eq!(pick.uri, "soft", "{:?}", pick.reasons);
+        // Into the hard one anyway: it comes in at the soft one's level and rides up.
+        let (t, _) = plan(a.analysis.as_ref().unwrap(), pool[0].analysis.as_ref().unwrap(), &Prefs::default(), 0.0, false).unwrap();
+        assert!(t.gain_db < -2.0, "{t:?}");
+    }
+
+    #[test]
+    fn a_wider_tempo_gap_is_ridden_by_both() {
+        let a = cand("a", 120.0, 220.0);
+        let aa = a.analysis.as_ref().unwrap();
+        // The same song, 12.5 % faster (as analyzed).
+        let with_bpm = |k: f32| { let mut x = (**aa).clone(); x.bpm = aa.bpm * k; x };
+        let bb = with_bpm(1.125);
+        let (t, _) = plan(aa, &bb, &Prefs { length: Length::Full, ..Prefs::default() }, 0.0, false).unwrap();
+        // They meet in the middle: the playing song half way up, the next one coming in half way
+        // down and riding back after the mix, slower than the playing song's ramp.
+        let half = 1.125f64.sqrt();
+        assert!((t.a_speed - half).abs() < 0.005, "{t:?}");
+        assert!((t.speed - 1.0 / half).abs() < 0.01 && t.speed < 1.0, "{t:?}");
+        assert!(t.settle_ms > t.pre_glide_ms && t.pre_glide_ms >= 8.0 * 4.0 * 60_000.0 / f64::from(aa.bpm) - 1.0, "{t:?}");
+        // Near tempos: the playing song alone, over a gentler ramp for a smaller change.
+        let cc = with_bpm(1.02);
+        let (t2, _) = plan(aa, &cc, &Prefs { length: Length::Full, ..Prefs::default() }, 0.0, false).unwrap();
+        assert!(t2.speed == 1.0 && t2.settle_ms == 0.0 && t2.pre_glide_ms <= t.pre_glide_ms, "{t2:?}");
+    }
+
+    #[test]
+    fn a_stretched_window_runs_toward_the_end() {
+        let a = cand("a", 124.0, 220.0);
+        let aa = a.analysis.as_ref().unwrap();
+        let p = Prefs { length: Length::Quick, ..Prefs::default() };
+        let (from, to) = window(aa, &p, 0.0, false);
+        let (from2, to2) = window(aa, &Prefs { stretch: true, ..p.clone() }, 0.0, false);
+        assert!(from2 == from && to2 > to + 30_000.0, "{to} {to2}");
+    }
+
+    #[test]
+    fn rings_widen_from_the_heading() {
+        use crate::catalog::mix::Attrs;
+        let p = Prefs::default();
+        assert_eq!(ring_of(124.0, Some((8, true)), Attrs { bpm: 126.0, camelot: Some((9, true)) }, &p), 0);
+        assert_eq!(ring_of(124.0, Some((8, true)), Attrs { bpm: 136.0, camelot: Some((10, true)) }, &p), 1);
+        assert_eq!(ring_of(124.0, Some((8, true)), Attrs { bpm: 90.0, camelot: Some((2, false)) }, &p), 2);
+        // Double time is near.
+        assert_eq!(ring_of(70.0, Some((8, true)), Attrs { bpm: 140.0, camelot: Some((8, true)) }, &p), 0);
+    }
+
+    #[test]
+    fn cuts_wait_for_the_end_of_a_sung_line() {
+        let a = cand("a", 125.0, 220.0);
+        let b = cand("b", 125.0, 220.0);
+        let (aa, bb) = (a.analysis.as_ref().unwrap(), b.analysis.as_ref().unwrap());
+        let prefs = Prefs { styles: vec![Style::Cut], length: Length::Full, ..Prefs::default() };
+        let (free, _) = plan_with(aa, bb, &prefs, 0.0, false, (None, None)).unwrap();
+        // Someone sings across that cut (from a beat before to a bar after): the cut moves off it.
+        let step = 50.0;
+        let prob: Vec<u8> = (0..(f64::from(aa.duration_ms) / step) as usize)
+            .map(|i| { let ms = i as f64 * step; if ms > free.mix_start_ms - 600.0 && ms < free.mix_start_ms + 2_000.0 { 100 } else { 0 } })
+            .collect();
+        let sung = crate::catalog::mix::Vocals { start_ms: 0.0, step_ms: step, prob };
+        let (t, _) = plan_with(aa, bb, &prefs, 0.0, false, (Some(&sung), None)).unwrap();
+        assert!((t.mix_start_ms - free.mix_start_ms).abs() > 2_000.0, "{} vs {}", t.mix_start_ms, free.mix_start_ms);
+        assert!(sung.between(t.mix_start_ms - 250.0, t.mix_start_ms + 250.0) < 0.2);
+    }
+
+    #[test]
+    fn a_long_set_on_a_short_playlist_replays_the_oldest() {
+        let a = cand("a", 125.0, 220.0);
+        let pool = vec![cand("b", 125.0, 220.0), cand("c", 125.0, 220.0), cand("d", 125.0, 220.0), cand("e", 125.0, 220.0)];
+        // Every song played, the oldest first: only "b" and "c" are past the replay gap.
+        let history: Vec<String> = ["b", "c", "d", "e", "a"].map(String::from).to_vec();
+        let ctx = Context { current: &a, position_ms: 0.0, history: &history, recent_artists: &[], session_progress: 0.9, asap: false };
+        let pick = pick_next(&ctx, &pool, &Prefs::default()).expect("a replay");
+        assert!(pick.uri == "b" || pick.uri == "c", "{}", pick.uri);
     }
 
     #[test]

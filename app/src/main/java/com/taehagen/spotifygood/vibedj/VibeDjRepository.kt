@@ -13,7 +13,15 @@ import com.taehagen.spotifygood.model.DownloadState
 import com.taehagen.spotifygood.model.Track
 import com.taehagen.spotifygood.ui.screens.library.explicitFilterFlow
 import com.taehagen.spotifygood.download.CollectionType
+import com.taehagen.spotifygood.data.SearchType
+import com.taehagen.spotifygood.data.dataOrNull
+import com.taehagen.spotifygood.data.Resource
+import com.taehagen.spotifygood.model.best
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
@@ -48,6 +56,60 @@ class VibeDjRepository(private val graph: AppGraph) {
     private val _analyzeDownloads = MutableStateFlow(prefsFile.getBoolean(KEY_BACKGROUND, true))
     val analyzeDownloads: StateFlow<Boolean> = _analyzeDownloads.asStateFlow()
 
+    /**
+     * Playlists and albums (This playlist) or downloads (Downloads) chosen to mix from instead of
+     * the playing playlist or every download; empty: those defaults.
+     */
+    private val _picks = MutableStateFlow(
+        prefsFile.getString(KEY_PICKS, null)?.let { runCatching { json.decodeFromString<Map<String, List<DjPick>>>(it) }.getOrNull() } ?: emptyMap()
+    )
+    val picks: StateFlow<Map<String, List<DjPick>>> = _picks.asStateFlow()
+
+    fun setPicks(source: DjSource, list: List<DjPick>) {
+        _picks.value = _picks.value + (source.id to list)
+        prefsFile.edit().putString(KEY_PICKS, json.encodeToString(_picks.value)).apply()
+        if (list.isNotEmpty()) setSource(source)
+    }
+
+    /** Each source and what it would mix from right now (null: it can't, grayed out). */
+    val sources: StateFlow<Map<DjSource, String?>> = combine(
+        graph.events.playback, graph.engine.isOnline, graph.database.downloads().observeListRows(), _picks,
+    ) { snap, online, rows, picks ->
+        val offline = snap.offline || !online
+        val ctx = snap.context
+        val downloads = rows.count { it.state == DownloadState.COMPLETED && it.uri.startsWith("spotify:track:") }
+        val queued = snap.nextTracks.count { !it.isEpisode }
+        val chosen = { s: DjSource -> picks[s.id].orEmpty().takeIf { it.isNotEmpty() }?.let { names(it) } }
+        mapOf(
+            DjSource.CONTEXT to (chosen(DjSource.CONTEXT)?.takeIf { !offline || downloads > 0 } ?: ctx?.takeIf { it.type == ContextType.PLAYLIST || it.type == ContextType.ALBUM || (offline && it.type == ContextType.COLLECTION) }
+                ?.let { "Songs from ${it.name ?: "this ${it.type.name.lowercase()}"}" }),
+            DjSource.QUEUE to queued.takeIf { it > 0 }?.let { "The ${it + 1} songs in your queue" },
+            DjSource.DOWNLOADS to downloads.takeIf { it > 0 }?.let { chosen(DjSource.DOWNLOADS) ?: "Your $it downloaded songs" },
+            DjSource.RADIO to snap.track?.takeIf { !offline && !it.isEpisode }?.let { "Songs like ${it.name ?: "this one"}" },
+        )
+    }.stateIn(graph.appScope, SharingStarted.WhileSubscribed(5_000), emptyMap())
+
+    /** The chosen source when it can mix now, else the first that can. */
+    fun effectiveSource(): DjSource {
+        val m = sources.value
+        return _source.value.takeIf { m.isEmpty() || m[it] != null } ?: DjSource.entries.firstOrNull { m[it] != null } ?: _source.value
+    }
+
+    private val meta: MutableMap<String, Track> = java.util.concurrent.ConcurrentHashMap()
+
+    /** Names and covers of these songs (kept; downloaded ones from their stored data). */
+    suspend fun tracks(uris: List<String>): Map<String, Track> {
+        val missing = uris.filter { it.startsWith("spotify:track:") && it !in meta }.distinct()
+        if (missing.isNotEmpty()) {
+            val stored = downloaded(hidden = false)
+            missing.forEach { u -> stored[u]?.let { meta[u] = it } }
+            missing.filter { it !in meta }.takeIf { it.isNotEmpty() }?.let { rest ->
+                runCatching { graph.catalog.tracks(rest) }.getOrNull()?.forEach { meta[it.uri] = it }
+            }
+        }
+        return uris.mapNotNull { u -> meta[u]?.let { u to it } }.toMap()
+    }
+
     val state: StateFlow<DjState> get() = graph.events.djState
     val plan: StateFlow<DjPlan?> get() = graph.events.djPlan
 
@@ -71,7 +133,7 @@ class VibeDjRepository(private val graph: AppGraph) {
         graph.appScope.launch {
             kotlinx.coroutines.flow.combine(graph.explicitFilterFlow(), graph.engine.isOnline) { e, o -> e to o }.distinctUntilChanged().drop(1).collect {
                 if (state.value.active) runCatching {
-                    graph.rpc.callRaw("dj.setPool", rpcArgs { put("pool", json.encodeToJsonElement(buildPool(_source.value))); put("append", false) })
+                    graph.rpc.callRaw("dj.setPool", rpcArgs { put("pool", json.encodeToJsonElement(buildPool(effectiveSource()))); put("append", false) })
                 }
             }
         }
@@ -95,17 +157,26 @@ class VibeDjRepository(private val graph: AppGraph) {
         scheduleBackgroundAnalysis()
     }
 
+    /** "Songs from A, B and 3 more". */
+    private fun names(list: List<DjPick>) =
+        "Songs from " + list.take(2).joinToString(", ") { it.name } + if (list.size > 2) " and ${list.size - 2} more" else ""
+
     suspend fun start() {
-        // Vibe DJ mixes music: a podcast or nothing playing has nothing to mix from.
-        val now = graph.events.playback.value.track
-        if (now == null || now.isEpisode) return
         _starting.value = true
         try {
-            val pool = buildPool(_source.value)
-            val snap = graph.events.playback.value
+            val source = effectiveSource()
+            // A slow lookup (the network waking up after the app sat a while) never holds Start.
+            val pool = withTimeoutOrNull(20_000) { buildPool(source) } ?: buildPool(DjSource.QUEUE)
+            // Nothing playing (or a podcast): it starts the set itself from the chosen songs.
+            val now = graph.events.playback.value.track
+            if (now == null || now.isEpisode) {
+                val first = pool.shuffled().take(50).map { it.uri }.ifEmpty { return }
+                graph.player.playTracks(first)
+                withTimeoutOrNull(8_000) { while (graph.events.playback.value.track?.uri !in first) delay(200) } ?: return
+            }
             graph.rpc.callRaw("dj.start", rpcArgs {
                 put("pool", json.encodeToJsonElement(pool))
-                put("source", rpcArgs { put("kind", _source.value.id); put("name", snap.context?.name ?: _source.value.label) })
+                put("source", rpcArgs { put("kind", source.id); put("name", sources.value[source] ?: source.label) })
                 put("prefs", json.encodeToJsonElement(_prefs.value))
             })
         } finally {
@@ -114,6 +185,59 @@ class VibeDjRepository(private val graph: AppGraph) {
     }
 
     fun stop() = graph.rpc.fire("dj.stop")
+
+    @Serializable
+    private data class History(val uris: List<String> = emptyList())
+
+    /** The set so far, in order (the playing song last). */
+    suspend fun history(): List<String> =
+        runCatching { graph.rpc.callOffMain<History>("dj.history").uris }.getOrDefault(emptyList())
+
+    /** Saves the set so far as a new playlist; its uri, or null when there's nothing to save. */
+    suspend fun saveSet(name: String): String? = history().takeIf { it.isNotEmpty() }?.let { graph.playlists.create(name, "Mixed by Vibe DJ", initialUris = it) }
+
+    /** Your library's playlists, saved albums and Liked Songs, for the playlist picker. */
+    suspend fun libraryPicks(): List<DjPick> {
+        val playlists = withTimeoutOrNull(10_000) { graph.library.playlists().first { it !is Resource.Loading || it.cached != null }.dataOrNull }
+        val albums = withTimeoutOrNull(10_000) { graph.library.albums().first { it !is Resource.Loading || it.cached != null }.dataOrNull }
+        return listOf(DjPick("spotify:collection", "Liked Songs", "collection")) +
+            playlists?.flatPlaylists().orEmpty().mapNotNull { e -> e.uri?.let { DjPick(it, e.name, "playlist", e.images.best(120), e.owner?.displayName) } } +
+            albums.orEmpty().map { a -> DjPick(a.album.uri, a.album.name, "album", a.album.images.best(120), a.album.artists.firstOrNull()?.name) }
+    }
+
+    /** Playlists and albums matching [query], for the playlist picker. */
+    suspend fun searchPicks(query: String): List<DjPick> = runCatching {
+        val r = graph.search.search(query, setOf(SearchType.PLAYLIST, SearchType.ALBUM), limit = 20)
+        r.playlists.map { DjPick(it.uri, it.name, "playlist", it.images.best(120), it.owner?.displayName) } +
+            r.albums.map { DjPick(it.uri, it.name, "album", it.images.best(120), it.artists.firstOrNull()?.name) }
+    }.getOrDefault(emptyList())
+
+    /** Downloaded playlists, albums and Liked Songs, then every downloaded song, for the downloads picker. */
+    suspend fun downloadPicks(): List<DjPick> {
+        val lists = graph.database.collections().getAll().filter { it.type != CollectionType.SHOW.wire }.sortedByDescending { it.addedAt }.map { c ->
+            val n = runCatching { json.decodeFromString<List<String>>(c.itemUrisJson).size }.getOrDefault(0)
+            DjPick(c.uri, c.name, c.type, c.imageUrl, "$n songs")
+        }
+        val songs = downloaded().mapNotNull { (uri, t) -> t?.let { DjPick(uri, it.name, "track", it.album?.images?.best(120), it.artists.firstOrNull()?.name) } }
+        return lists + songs
+    }
+
+    /** The songs of chosen playlists and albums (or downloads), taken in turn so a long first one
+     *  doesn't crowd out the rest of the pool. */
+    private suspend fun picked(list: List<DjPick>, offline: Boolean): List<String> {
+        val dao = graph.database.collections()
+        suspend fun stored(uri: String) = dao.get(uri)?.let { c -> runCatching { json.decodeFromString<List<String>>(c.itemUrisJson) }.getOrNull() }
+        val lists = list.map { p ->
+            when {
+                p.kind == "track" -> listOf(p.uri)
+                offline -> stored(p.uri).orEmpty()
+                p.kind == "playlist" -> runCatching { graph.catalog.playlistItemUris(p.uri) }.getOrNull() ?: stored(p.uri).orEmpty()
+                p.kind == "album" -> runCatching { graph.rpc.callOffMain<com.taehagen.spotifygood.model.Album>("catalog.album", rpcArgs { put("uri", p.uri) }).tracks.map { it.uri } }.getOrNull() ?: stored(p.uri).orEmpty()
+                else -> runCatching { graph.library.allLikedTrackUris() }.getOrNull() ?: stored(p.uri).orEmpty()
+            }
+        }
+        return buildList { for (i in 0 until (lists.maxOfOrNull { it.size } ?: 0)) lists.forEach { l -> l.getOrNull(i)?.let(::add) } }.distinct()
+    }
 
     fun lockNext(uri: String?) = graph.rpc.fire("dj.lockNext", rpcArgs { put("uri", uri) })
 
@@ -138,7 +262,7 @@ class VibeDjRepository(private val graph: AppGraph) {
     }
 
     /** The songs of the pool, for the "Get to a song" picker. */
-    suspend fun poolTracks(): List<DjPoolTrack> = buildPool(_source.value)
+    suspend fun poolTracks(): List<DjPoolTrack> = buildPool(effectiveSource())
 
     suspend fun trackInfo(uri: String): DjTrack? =
         runCatching { graph.rpc.callOffMain<DjTrack?>("dj.trackInfo", rpcArgs { put("uri", uri) }) }.getOrNull()
@@ -186,7 +310,7 @@ class VibeDjRepository(private val graph: AppGraph) {
         val tracks = uris.distinct().filter { it.startsWith("spotify:track:") }
         val meta = mutableMapOf<String, Track>()
         for (chunk in tracks.chunked(50)) {
-            runCatching { graph.catalog.tracks(chunk) }.getOrNull()?.forEach { meta[it.uri] = it }
+            runCatching { graph.catalog.tracks(chunk) }.getOrNull()?.forEach { meta[it.uri] = it; this.meta[it.uri] = it }
         }
         val hidden = hideExplicit()
         return tracks.filter { meta[it]?.mixable(hidden) != false }.map { uri ->
@@ -210,11 +334,12 @@ class VibeDjRepository(private val graph: AppGraph) {
         val snap = graph.events.playback.value
         val offline = snap.offline || !graph.engine.isOnline.value
         val queue = (listOfNotNull(snap.track) + snap.nextTracks).filter { !it.isEpisode && (it == snap.track || !(hidden && it.explicit)) }
+        val picks = _picks.value[source.id].orEmpty()
         val uris: List<String> = when (source) {
-            DjSource.DOWNLOADS -> local.toList()
+            DjSource.DOWNLOADS -> if (picks.isEmpty()) local.toList() else picked(picks, true).filter { it in local }
             DjSource.QUEUE -> queue.map { it.uri }
             DjSource.RADIO -> if (offline) local.toList() else return radioPool(snap.track?.uri ?: return emptyList(), local)
-            DjSource.CONTEXT -> {
+            DjSource.CONTEXT -> if (picks.isNotEmpty()) picked(picks, offline) else {
                 val ctx = snap.context
                 val all = when {
                     // Offline: a downloaded playlist or album's own songs, in its order (Liked Songs too).
@@ -267,6 +392,7 @@ class VibeDjRepository(private val graph: AppGraph) {
         // v2: new defaults (no key lock, no cuts, longer blends) replace the first ones.
         private const val KEY_PREFS = "prefs2"
         private const val KEY_SOURCE = "source"
+        private const val KEY_PICKS = "picks"
         /** Below this many songs, the context is topped up with Spotify radio. */
         private const val MIN_CONTEXT_POOL = 25
         private const val KEY_BACKGROUND = "analyzeDownloads"

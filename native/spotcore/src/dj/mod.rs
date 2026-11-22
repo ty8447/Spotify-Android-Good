@@ -37,8 +37,9 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
-/// How long before the mix (and its tempo glide) deck B starts loading the next song.
-const CUE_LEAD_MS: f64 = 10_000.0;
+/// How long before the mix (and its tempo glide) deck B starts loading the next song: long enough
+/// for a streamed song to fetch and seek to its entry (the deck then waits, its 3 s ring full).
+const CUE_LEAD_MS: f64 = 30_000.0;
 /// Streamed songs analyzed ahead at a time (each costs an audio key and a download).
 const ONLINE_LOOKAHEAD: usize = 4;
 
@@ -168,14 +169,27 @@ pub async fn handle(method: &str, a: Value) -> AppResult<Value> {
                 }
                 st.started = Instant::now();
                 st.history.clear();
+                // The song it starts from is part of the set (never picked again, saved with it).
+                if let Some(t) = connect::playback_snapshot().track.filter(|t| !t.is_episode) {
+                    st.history.push(t.uri);
+                }
                 st.skipped.clear();
                 st.target = None;
                 st.locked = None;
                 st.planned = None;
                 st.plan_rev += 1;
             }
-            ensure_loop();
+            restart_loop().await;
             Ok(state_json(true))
+        }
+        // The set so far, in order (the playing song last), for the tracklist and "Save as playlist".
+        "dj.history" => {
+            let st = STATE.lock();
+            let mut uris = st.history.clone();
+            if let Some(c) = st.current.clone().filter(|c| uris.last() != Some(c)) {
+                uris.push(c);
+            }
+            Ok(json!({ "uris": uris }))
         }
         "dj.stop" => {
             let mut st = STATE.lock();
@@ -209,6 +223,8 @@ pub async fn handle(method: &str, a: Value) -> AppResult<Value> {
                 }
             }
             prefetch_attributes(st.pool.iter().map(|t| t.uri.clone()).collect());
+            // Sung lines for the whole pool (cuts land between them), in batches.
+            prefetch_vocals(st.pool.iter().map(|t| t.uri.clone()).collect());
             Ok(json!({ "size": st.pool.len() }))
         }
         "dj.setPrefs" => {
@@ -315,7 +331,7 @@ pub async fn handle(method: &str, a: Value) -> AppResult<Value> {
                 }
             }
             if STATE.lock().mode == Mode::Off {
-                *ANALYSIS.lock().await = None;
+                drop_deck(ANALYSIS.lock().await.take());
             }
             Ok(json!({ "analyzed": done, "failed": failed }))
         }
@@ -378,8 +394,8 @@ fn replan_unarmed(st: &mut State) {
 
 async fn analyze(uri: &str, background: bool) -> bool {
     let mut deck = ANALYSIS.lock().await;
-    if deck.is_none() {
-        *deck = Some(AnalysisDeck::new());
+    if deck.as_ref().is_none_or(AnalysisDeck::stale) {
+        drop_deck(deck.replace(AnalysisDeck::new()));
     }
     STATE.lock().analyzing = Some(uri.to_string());
     let ok = match deck.as_mut() {
@@ -388,6 +404,18 @@ async fn analyze(uri: &str, background: bool) -> bool {
     };
     STATE.lock().analyzing = None;
     ok
+}
+
+/// A fresh loop for a new start: one left stuck from before (a call that never answered after the
+/// app sat paused) is let go rather than waited on, which used to leave Stop and the mixing dead
+/// until the app was closed.
+async fn restart_loop() {
+    let old = LOOP.lock().take();
+    if let Some(h) = old {
+        h.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(2), h).await;
+    }
+    ensure_loop();
 }
 
 fn ensure_loop() {
@@ -406,20 +434,31 @@ fn active(st: &State) -> bool {
     st.mode != Mode::Off || st.mixed.is_some()
 }
 
-/// Spotify's tempo and key of these songs (one batched request), to rank them before analysis.
+/// Spotify's tempo and key of these songs (one batched request), to rank them before analysis;
+/// kept on disk (with what was known from before) for offline sessions.
 fn prefetch_attributes(uris: Vec<String>) {
     crate::runtime::handle().spawn(async move {
+        static SEEDED: std::sync::Once = std::sync::Once::new();
+        SEEDED.call_once(|| mix::seed_attributes(store::load_attrs()));
         if let Ok(s) = crate::engine::session() {
             mix::attributes(&s, &uris).await;
+            store::save_attrs(&mix::attributes_snapshot());
         }
     });
 }
 
-/// The playing song's tempo and Camelot key: from its analysis, else Spotify's.
+/// The quickest tempo and key known for a song: Spotify's, else any analysis kept (even older;
+/// looked up once per song).
+fn sketch(uri: &str) -> Option<mix::Attrs> {
+    static KEPT: LazyLock<parking_lot::Mutex<std::collections::HashMap<String, Option<mix::Attrs>>>> = LazyLock::new(Default::default);
+    mix::attributes_cached(uri).or_else(|| *KEPT.lock().entry(uri.to_string()).or_insert_with(|| store::sketch(uri)))
+}
+
+/// The playing song's tempo and Camelot key: from its analysis, else the quickest known.
 fn tempo_key(uri: &str, a: Option<&Analysis>) -> Option<(f32, Option<(u8, bool)>)> {
     match a {
         Some(a) => Some((a.bpm, Some((analysis::camelot_number(a.key, a.minor), a.minor)))),
-        None => mix::attributes_cached(uri).map(|t| (t.bpm, t.camelot)),
+        None => sketch(uri).map(|t| (t.bpm, t.camelot)),
     }
 }
 
@@ -431,12 +470,14 @@ fn end_cut(st: &State, a_uri: &str, a: Option<&Analysis>, pos: f64, a_duration: 
         return None;
     }
     let tk = tempo_key(a_uri, a);
-    let fresh = |u: &str| u != a_uri && !st.history.iter().any(|h| h == u) && !st.skipped.contains(u);
+    // Played songs only after the unplayed ones, and none of the last few (a long set runs out).
+    let played = |u: &str| st.history.iter().any(|h| h == u);
+    let fresh = |u: &str| u != a_uri && !st.history.iter().rev().take(planner::repeat_gap(&st.prefs, st.pool.len())).any(|h| h == u) && !st.skipped.contains(u);
     let best = tk.and_then(|(bpm, cam)| {
         st.pool
             .iter()
             .filter(|p| fresh(&p.uri))
-            .filter_map(|p| Some((p, planner::quick_score(bpm, cam, mix::attributes_cached(&p.uri)?, &st.prefs))))
+            .filter_map(|p| Some((p, planner::quick_score(bpm, cam, sketch(&p.uri)?, &st.prefs) - if played(&p.uri) { 2.0 } else { 0.0 })))
             .max_by(|x, y| x.1.total_cmp(&y.1))
             .map(|x| x.0.uri.clone())
     });
@@ -451,9 +492,7 @@ fn end_cut(st: &State, a_uri: &str, a: Option<&Analysis>, pos: f64, a_duration: 
 fn prefetch_vocals(uris: Vec<String>) {
     crate::runtime::handle().spawn(async move {
         let Ok(s) = crate::engine::session() else { return };
-        for u in uris.into_iter().filter(|u| u.starts_with("spotify:track:")) {
-            let _ = mix::vocals(&s, &u).await;
-        }
+        mix::vocals_many(&s, &uris).await;
     });
 }
 
@@ -629,34 +668,7 @@ fn decide(st: &mut State, snap: &PlaybackSnapshot, a_uri: &str, pos: f64) -> Opt
                 return end_cut(st, a_uri, None, pos, a_duration, next_up.map(|b| b.uri.as_str())).map(|p| mk(p, st));
             };
             // Keep a few unanalysed songs of the pool in the analysis queue.
-            let wanted: Vec<String> = {
-                let mut v: Vec<&PoolTrack> = st
-                    .pool
-                    .iter()
-                    .filter(|p| p.uri != a_uri && !st.queue.contains(&p.uri) && store::get(&p.uri).is_none() && !store::failed_recently(&p.uri))
-                    .collect();
-                // Downloaded songs first (no key, no data); within each, the closest tempo and key
-                // by Spotify's numbers first (then a stable shuffle), so a fitting song is ready soonest.
-                let tk = tempo_key(a_uri, Some(&a));
-                let quick = |p: &PoolTrack| match (tk, mix::attributes_cached(&p.uri)) {
-                    (Some((bpm, cam)), Some(b)) => planner::quick_score(bpm, cam, b, &st.prefs),
-                    _ => 0.5,
-                };
-                let hash = |p: &PoolTrack| p.uri.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
-                v.sort_by(|x, y| x.local.cmp(&y.local).reverse().then(quick(y).total_cmp(&quick(x))).then(hash(x).cmp(&hash(y))));
-                let online_pending = st.queue.len();
-                let mut out = Vec::new();
-                for p in v {
-                    if !p.local && online_pending + out.len() >= ONLINE_LOOKAHEAD {
-                        break;
-                    }
-                    out.push(p.uri.clone());
-                    if out.len() >= 16 {
-                        break;
-                    }
-                }
-                out
-            };
+            let wanted = analysis_order(st, &a, &[a_uri], 16);
             for u in wanted {
                 queue_back(st, &u);
             }
@@ -677,11 +689,14 @@ fn decide(st: &mut State, snap: &PlaybackSnapshot, a_uri: &str, pos: f64) -> Opt
                             t.path = path.clone();
                         }
                         if let Some(hop) = path.get(1).and_then(|u| pool.iter().find(|c| c.uri == *u)) {
-                            let b = hop.analysis.clone()?;
+                            // A hop that can't be mixed from here yet falls back to the usual pick
+                            // (it used to stop the set planning anything).
                             let (va, vb) = (mix::vocals_cached(a_uri), mix::vocals_cached(&hop.uri));
-                            let (t, _) = planner::plan_with(&a, &b, &st.prefs, pos, asap || tg.asap, (va.as_ref(), vb.as_ref()))?;
-                            let reasons = if hop.uri == tg.uri { vec!["your pick".to_string()] } else { vec![format!("on the way to {}", target.name)] };
-                            return Some(mk(Pick { uri: hop.uri.clone(), score: 1.0, transition: t, reasons }, st));
+                            let planned = hop.analysis.as_ref().and_then(|b| planner::plan_with(&a, b, &st.prefs, pos, asap || tg.asap, (va.as_ref(), vb.as_ref())));
+                            if let Some((t, _)) = planned {
+                                let reasons = if hop.uri == tg.uri { vec!["your pick".to_string()] } else { vec![format!("on the way to {}", target.name)] };
+                                return Some(mk(Pick { uri: hop.uri.clone(), score: 1.0, transition: t, reasons }, st));
+                            }
                         }
                     }
                 }
@@ -715,6 +730,38 @@ fn decide(st: &mut State, snap: &PlaybackSnapshot, a_uri: &str, pos: f64) -> Opt
     }
 }
 
+/// Unanalyzed pool songs to analyze next, around `around` (the playing song, or the next one when
+/// planning ahead), at most `limit`; none of `skip` or the songs already played.
+/// The pre-screen: from tempo and key alone (Spotify's, or an older analysis), songs in the ring
+/// around where the set is heading (see `planner::ring_of`) are analyzed first, downloaded ones
+/// first within a ring (no key, no data), the closest first; the outer rings follow, so the search
+/// widens only after the near songs.
+fn analysis_order(st: &State, around: &Analysis, skip: &[&str], limit: usize) -> Vec<String> {
+    let progress = st.started.elapsed().as_secs_f32() / (st.prefs.session_minutes.max(1) as f32 * 60.0);
+    let (bpm, cam) = (planner::momentum_bpm(around, &st.prefs, progress), Some((analysis::camelot_number(around.key, around.minor), around.minor)));
+    let hash = |p: &PoolTrack| p.uri.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
+    let mut keyed: Vec<(&PoolTrack, u8, f32)> = st
+        .pool
+        .iter()
+        .filter(|p| !skip.contains(&p.uri.as_str()) && !st.history.contains(&p.uri) && !st.queue.contains(&p.uri))
+        .filter(|p| store::get(&p.uri).is_none() && !store::failed_recently(&p.uri))
+        .map(|p| match sketch(&p.uri) {
+            Some(b) => (p, planner::ring_of(bpm, cam, b, &st.prefs), planner::quick_score(bpm, cam, b, &st.prefs)),
+            None => (p, 1, 0.5),
+        })
+        .collect();
+    keyed.sort_by(|x, y| x.1.cmp(&y.1).then(y.0.local.cmp(&x.0.local)).then(y.2.total_cmp(&x.2)).then(hash(x.0).cmp(&hash(y.0))));
+    let online_pending = st.queue.len();
+    let mut out = Vec::new();
+    for (p, _, _) in keyed {
+        if out.len() >= limit || (!p.local && online_pending + out.len() >= ONLINE_LOOKAHEAD) {
+            break;
+        }
+        out.push(p.uri.clone());
+    }
+    out
+}
+
 fn queue_front(st: &mut State, uri: &str) {
     if st.analyzing.as_deref() == Some(uri) || store::failed_recently(uri) {
         return;
@@ -730,20 +777,47 @@ fn queue_back(st: &mut State, uri: &str) {
     st.queue.push_back(uri.to_string());
 }
 
-async fn drop_deck(deck: Option<DeckB>) {
+/// A deck is let go off the loop: dropping one joins its player's thread, which a dead session can
+/// keep busy.
+fn drop_deck<T: Send + 'static>(deck: Option<T>) {
     if let Some(d) = deck {
-        let _ = tokio::task::spawn_blocking(move || drop(d)).await;
+        crate::runtime::handle().spawn_blocking(move || drop(d));
+    }
+}
+
+/// The loop's own things, handed back however it ends: switched off, or aborted by a restart.
+struct Run {
+    deck_b: Option<DeckB>,
+    analysis: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        // Off: hand the output back to the main player.
+        self.analysis.abort();
+        if let Some(m) = mixer::current() {
+            m.engine.lock().cancel();
+        }
+        mixer::stop();
+        drop_deck(self.deck_b.take());
+        // A busy analysis deck (`dj.analyze`) is let go by its caller.
+        drop_deck(ANALYSIS.try_lock().ok().and_then(|mut d| d.take()));
+        emit(true);
     }
 }
 
 async fn run() {
-    let mut deck_b: Option<DeckB> = None;
-    let analysis = crate::runtime::handle().spawn(analysis_loop());
+    let mut run = Run { deck_b: None, analysis: crate::runtime::handle().spawn(analysis_loop()) };
+    let deck_b = &mut run.deck_b;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     loop {
         tick.tick().await;
         if !active(&STATE.lock()) {
             break;
+        }
+        // A deck on a dead session (a reconnect) plays nothing: the next cue makes a new one.
+        if deck_b.as_ref().is_some_and(DeckB::stale) {
+            drop_deck(deck_b.take());
         }
         let snap = connect::playback_snapshot();
         let local = snap.source == PlaybackSource::Local || snap.offline;
@@ -889,6 +963,15 @@ async fn run() {
                         p.pick.uri, t.style, t.mix_start_ms / 1000.0, t.length_ms / 1000.0, t.entry_ms / 1000.0, t.a_speed, t.speed
                     );
                     st.status = if p.pick.reasons.is_empty() { "Mix planned".into() } else { p.pick.reasons.join(" · ") };
+                    // Planning ahead: the songs that could follow the next one are analyzed while
+                    // this one plays, so the next search finds a mix ready.
+                    if st.prefs.plan_ahead {
+                        if let Some(b) = store::get(&p.pick.uri) {
+                            for u in analysis_order(&st, &b, &[&a_uri, &p.pick.uri], 6) {
+                                queue_back(&mut st, &u);
+                            }
+                        }
+                    }
                     st.planned = Some(p);
                     st.plan_rev += 1;
                 }
@@ -898,8 +981,10 @@ async fn run() {
             let key_lock = st.prefs.key_lock;
             if let Some(p) = st.planned.as_mut().filter(|p| p.a_uri == a_uri) {
                 let t = p.pick.transition.clone();
-                if !p.cued && pos >= t.mix_start_ms - t.pre_glide_ms - CUE_LEAD_MS {
-                    if t.mix_start_ms - t.pre_glide_ms < pos + 300.0 {
+                // The mix's lead-in: its tempo glide or its effect, whichever is longer.
+                let lead = t.pre_glide_ms.max(t.fx_ms);
+                if !p.cued && pos >= t.mix_start_ms - lead - CUE_LEAD_MS {
+                    if t.mix_start_ms - lead < pos + 300.0 {
                         // Too late for this point: plan again.
                         st.planned = None;
                         st.plan_rev += 1;
@@ -915,7 +1000,7 @@ async fn run() {
                     }
                 } else if p.cued && !p.armed {
                     let primed = m.ring_b.buffered_frames() >= 44_100;
-                    if primed || pos >= t.mix_start_ms - t.pre_glide_ms - 1_500.0 {
+                    if primed || pos >= t.mix_start_ms - lead - 1_500.0 {
                         log::info!("vibe dj: armed (deck B primed: {primed})");
                         // The next song's stretcher: key-locked only when it is moved (its tempo with
                         // key lock, or its pitch); usually it comes in as it is.
@@ -932,21 +1017,17 @@ async fn run() {
             }
         }
         for (method, args) in actions {
-            if let Err(e) = connect::handle(method, args).await {
-                log::warn!("vibe dj: {method} failed: {e}");
+            // Never waited on for long: a call that doesn't answer (a session gone quiet after a
+            // pause) mustn't stall the loop.
+            match tokio::time::timeout(Duration::from_secs(8), connect::handle(method, args)).await {
+                Ok(Err(e)) => log::warn!("vibe dj: {method} failed: {e}"),
+                Err(_) => log::warn!("vibe dj: {method} timed out"),
+                Ok(Ok(_)) => {}
             }
         }
         emit(false);
     }
-    // Off: hand the output back to the main player.
-    if let Some(m) = mixer::current() {
-        m.engine.lock().cancel();
-    }
-    mixer::stop();
-    drop_deck(deck_b.take()).await;
-    analysis.abort();
-    *ANALYSIS.lock().await = None;
-    emit(true);
+    drop(run);
 }
 
 async fn analysis_loop() {
@@ -962,6 +1043,13 @@ async fn analysis_loop() {
             Some(uri) if store::get(&uri).is_none() => {
                 if analyze(&uri, false).await {
                     prefetch_vocals(vec![uri]);
+                    // A rough plan (or a cut on tempo and key alone) is looked at again with each
+                    // new song analyzed, until its deck B is cued.
+                    let mut st = STATE.lock();
+                    let rough = st.planned.as_ref().is_some_and(|p| p.pick.reasons.iter().any(|r| r.starts_with("rough mix") || r == "closest tempo and key"));
+                    if rough && st.locked.is_none() {
+                        replan_unarmed(&mut st);
+                    }
                 }
             }
             Some(_) => {}
@@ -1021,10 +1109,10 @@ fn state_json(full: bool) -> Value {
         "target": st.target.as_ref().map(|t| json!({ "uri": t.uri, "asap": t.asap, "path": t.path })),
         "locked": st.locked,
         "elapsedMs": st.started.elapsed().as_millis() as u64,
+        "source": st.source,
     });
     if full {
         v["prefs"] = serde_json::to_value(&st.prefs).unwrap_or(Value::Null);
-        v["source"] = st.source.clone();
         v["plan"] = plan_json(&st);
     }
     v
