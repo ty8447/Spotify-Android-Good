@@ -34,9 +34,10 @@
     <string name="detail_show_less">Show less</string>
     <string name="detail_see_more">See more</string>
     <string name="detail_retry">Retry</string>
-    <string name="detail_duration_hr_min">%1$d hr %2$d min</string>
+    <string name="detail_duration_hr_min">%1$dh %2$dmin</string>
+    <string name="detail_duration_hr">%1$dh</string>
     <string name="detail_duration_min_sec">%1$d min %2$d sec</string>
-    <string name="detail_duration_min">%1$d min</string>
+    <string name="detail_duration_min">%1$dmin</string>
     <string name="detail_duration_sec">%1$d sec</string>
     <string name="detail_separator">%1$s • %2$s</string>
     <string name="detail_separator_plain">" • "</string>

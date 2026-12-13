@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -52,7 +53,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LifecycleStartEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.taehagen.spotifygood.data.callOffMain
 import com.taehagen.spotifygood.R
+import com.taehagen.spotifygood.model.transitionInto
+import com.taehagen.spotifygood.model.MixTransition
 import com.taehagen.spotifygood.model.Playlist
 import com.taehagen.spotifygood.model.PlaylistItem
 import com.taehagen.spotifygood.model.PlaylistOwner
@@ -143,6 +147,8 @@ fun PlaylistScreen(uri: String, contentPadding: PaddingValues, modifier: Modifie
             onShuffle = viewModel::shuffleContext,
             onRetryPartial = viewModel::retryPartial,
             onRetry = viewModel::retry,
+            onTransitionSaved = viewModel::transitionSaved,
+            onReordered = viewModel::reordered,
             onSort = viewModel::setSort,
             onToggleFollow = viewModel::toggleFollow,
             onDownload = viewModel::download,
@@ -252,6 +258,8 @@ private class PlaylistActions(
     val onRetryPartial: () -> Unit,
     /** Fetches the playlist again (e.g. to replace the downloaded copy). */
     val onRetry: () -> Unit,
+    val onTransitionSaved: (String?, MixTransition?) -> Unit,
+    val onReordered: () -> Unit,
     val onSort: (TrackSort) -> Unit,
     val onToggleFollow: () -> Unit,
     val onDownload: () -> Unit,
@@ -328,21 +336,75 @@ private fun PlaylistList(
     val trackUris = loadedRows.mapNotNull { it.item.track?.uri }
     androidx.compose.runtime.LaunchedEffect(uri, owned, loadedRows.isNotEmpty()) { if (owned) recommended.load(meta.name, trackUris) }
     val attrs = rememberAudioAttributes(graph, trackUris + recommended.songs.map { it.uri }, meta.mixed)
+    var editingTransition by remember { mutableStateOf<TransitionPair?>(null) }
+    var smartReorder by remember { mutableStateOf(false) }
+    editingTransition?.let { pair ->
+        TransitionEditor(
+            pair = pair,
+            onDismiss = { editingTransition = null },
+            onSaved = { actions.onTransitionSaved(pair.a.uid, it) },
+            onAddToPlaylist = { uris -> navigator.addToPlaylist(uris, uri) },
+        )
+    }
+    if (smartReorder) {
+        SmartReorderFlow(uri, loadedRows.map { it.item }, attrs) { applied ->
+            smartReorder = false
+            if (applied) actions.onReordered()
+        }
+    }
     var showNotes by androidx.compose.runtime.saveable.rememberSaveable(uri) { androidx.compose.runtime.mutableStateOf(true) }
     val changes = rememberPlaylistChanges(graph, uri, actions.onRetry)
+    // "Video": the app-wide switch to music videos (as Spotify's chip); covers become video thumbnails.
+    val videoOn by com.taehagen.spotifygood.ui.screens.video.NowPlayingVideo.enabled.collectAsStateWithLifecycle()
+    // Rows loaded by window count too, so scrolling a long playlist finds its videos.
+    val videoUris = remember(trackUris, windows) { trackUris + windows.pages.values.flatten().mapNotNull { it.item.track?.uri } }
+    val thumbs = rememberVideoThumbs(graph, videoUris, videoOn)
+    // "Select": checked rows (row key → item URI, in the order checked).
+    var selecting by rememberSaveable(uri) { mutableStateOf(false) }
+    var selected by remember(uri) { mutableStateOf<Map<String, String>>(emptyMap()) }
+    val endSelection = {
+        selecting = false
+        selected = emptyMap()
+    }
+    PageBackHandler(enabled = selecting, onBack = endSelection)
+    androidx.compose.runtime.LaunchedEffect(state.editMode) { if (state.editMode) endSelection() }
+    val toggleSelect: (PlaylistRow) -> Unit = { row ->
+        val itemUri = row.item.uri
+        if (itemUri != null) selected = if (row.key in selected) selected - row.key else selected + (row.key to itemUri)
+    }
+    val rowSelection: (PlaylistRow) -> RowSelection = { row ->
+        RowSelection(
+            selecting = selecting,
+            selected = row.key in selected,
+            onToggle = { toggleSelect(row) },
+            artworkUrl = row.item.uri?.let { thumbs[it] },
+        )
+    }
 
     Box(Modifier.fillMaxSize()) {
         LazyColumn(state = listState, contentPadding = contentPadding, modifier = Modifier.fillMaxSize()) {
             item(key = "header", contentType = "header") {
                 Column {
-                    PlaylistHeader(playlist, state, navigator, actions, changes)
+                    PlaylistHeader(playlist, state, navigator, actions, changes, onSmartReorder = { smartReorder = true })
                     val prompt = meta.prompt
                     if (prompt != null && !state.editMode) {
                         PromptedPlaylistBar(prompt, meta.mixed, meta.canEdit && !playlist.downloadedCopy, showNotes,
                             onToggleNotes = { showNotes = !showNotes }, changes = changes,
                             onAdd = actions.onAddSongs, onEdit = actions.onEdit, onDetails = actions.onEditDetails)
-                    } else if (owned) {
-                        // Any playlist of the user's can be mixed (smooth transitions), like Spotify's "Mix".
+                    }
+                    if (!state.editMode && playlist.total > 0) {
+                        PlaylistViewRow(
+                            videoOn = videoOn,
+                            selecting = selecting,
+                            onVideo = {
+                                val v = com.taehagen.spotifygood.ui.screens.video.NowPlayingVideo
+                                v.set(v.enabled, "videoOn", !videoOn)
+                            },
+                            onSelect = { if (selecting) endSelection() else selecting = true },
+                            // Any playlist can be mixed (smooth transitions), like Spotify's "Mix".
+                            mix = if (!playlist.downloadedCopy && prompt == null) { { MixChip(meta.mixed, changes) } } else null,
+                        )
+                    } else if (!state.editMode && !playlist.downloadedCopy && prompt == null) {
                         Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { MixChip(meta.mixed, changes) }
                     }
                 }
@@ -386,14 +448,19 @@ private fun PlaylistList(
                 key = { it.row.key },
                 contentType = { if (it.row.item.episode != null) "episode" else "track" },
             ) { visible ->
+                // Video mode lists only the songs with a music video, as Spotify does.
+                if (videoOn && !state.editMode && visible.row.item.uri !in thumbs) return@items
                 if (state.editMode) {
                     val dragging = reorderState.draggingKey == visible.row.key
+                    val mixedRow = meta.mixed && visible.row.item.track != null
                     EditableRow(
                         row = visible,
                         count = playlist.rows.size,
                         reorderState = reorderState,
                         onRemove = { actions.onRemoveItem(visible.row.key) },
                         onMove = actions.onMoveItem,
+                        trailing = if (mixedRow) { { BpmKeyBadge(attrs[visible.row.item.uri], visible.row.item.track?.durationMs) } } else null,
+                        below = if (mixedRow && visible.index < playlist.rows.size - 1) { { TransitionChip(visible.row.item.transitionInto(playlist.rows.getOrNull(visible.index + 1)?.item), onClick = null) } } else null,
                         modifier = Modifier
                             // The dragged item follows the finger; everything else animates into place.
                             .then(if (dragging) Modifier else Modifier.animateItem())
@@ -413,8 +480,22 @@ private fun PlaylistList(
                             navigator = navigator,
                             onPlay = actions.onPlayItem,
                             attr = attrs[visible.row.item.uri],
+                            selection = rowSelection(visible.row),
                         )
                         if (showNotes) visible.row.item.note?.let { SongNote(it) }
+                        // A mixed playlist: how this song goes into the next ("Fade", "Rise", "Auto"); a
+                        // tap opens Spotify's transition editor.
+                        if (meta.mixed && !videoOn && visible.row.item.track != null && visible.index < playlist.total - 1) {
+                            val next = loadedRows.getOrNull(visible.index + 1)?.item
+                            TransitionChip(visible.row.item.transitionInto(next), onClick = next?.takeIf { it.track != null }?.let { b ->
+                                {
+                                    editingTransition = TransitionPair(
+                                        uri, visible.row.item.copy(transition = visible.row.item.transitionInto(b)), b, attrs[visible.row.item.uri], attrs[b.uri],
+                                        canEdit = meta.canEdit && !playlist.downloadedCopy,
+                                    )
+                                }
+                            })
+                        }
                     }
                 }
             }
@@ -424,6 +505,7 @@ private fun PlaylistList(
                 items(count = placeholders, key = { "pos:${loaded + it}" }, contentType = { "track" }) { offset ->
                     val index = loaded + offset
                     val row = loadedRows.getOrNull(index) ?: windows[index]
+                    if (videoOn && (row == null || row.item.uri !in thumbs)) return@items
                     if (row != null) {
                         PlaylistItemRow(
                             uri = uri,
@@ -433,6 +515,7 @@ private fun PlaylistList(
                             navigator = navigator,
                             onPlay = actions.onPlayItem,
                             attr = attrs[row.item.uri],
+                            selection = rowSelection(row),
                         )
                     } else {
                         PlaceholderTrackRow()
@@ -486,8 +569,37 @@ private fun PlaylistList(
             bottomPadding = contentPadding.calculateBottomPadding(),
             label = label,
         )
+        androidx.compose.animation.AnimatedVisibility(
+            visible = selecting && selected.isNotEmpty(),
+            enter = androidx.compose.animation.slideInVertically { it } + androidx.compose.animation.fadeIn(),
+            exit = androidx.compose.animation.slideOutVertically { it } + androidx.compose.animation.fadeOut(),
+            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = contentPadding.calculateBottomPadding() + 12.dp),
+        ) {
+            SelectionBar(
+                count = selected.size,
+                onCancel = endSelection,
+                onAddToPlaylist = {
+                    navigator.addToPlaylist(selected.values.toList(), excludeUri = uri)
+                    endSelection()
+                },
+                onAddToQueue = {
+                    val uris = selected.values.toList()
+                    graph.player.addToQueue(uris)
+                    navigator.showMessage(if (uris.size == 1) "Added to queue" else "Added ${uris.size} songs to queue")
+                    endSelection()
+                },
+            )
+        }
     }
 }
+
+/** A row's part in "Select" mode, and its video thumbnail in video mode. */
+internal class RowSelection(
+    val selecting: Boolean,
+    val selected: Boolean,
+    val onToggle: () -> Unit,
+    val artworkUrl: String?,
+)
 
 /**
  * The fast scroller's bubble for the row at [index] of [count] ([item] null: not loaded yet): the
@@ -512,6 +624,7 @@ private fun PlaylistHeader(
     navigator: AppNavigator,
     actions: PlaylistActions,
     changes: PlaylistChanges,
+    onSmartReorder: () -> Unit = {},
 ) {
     val meta = playlist.meta
     val description = rememberRichText(playlist.description)
@@ -558,10 +671,30 @@ private fun PlaylistHeader(
                         )
                     }
                 }
-                val privacy = privacyLabel(meta)
-                val songs = songsAndDuration(playlist.total, state.list.totalDurationMs)
+                val stats = rememberPlaylistStats(meta.uri, playlist.revision, state.offline)
+                // Public: "6 saves • 🌐 • 50 songs, 45h 15min", as Spotify lays it out. A playlist of
+                // someone else's is public unless collaborative (Your Library's "public" flag on it only
+                // says whether it shows on the user's profile); the user's own one says itself.
+                val public = !meta.collaborative &&
+                    (if (meta.isOwnedByMe) meta.isPublic == true else meta.isPublic == true || stats.followers != null || meta.owner != null)
+                val privacy = privacyLabel(meta).takeUnless { public }
+                val songs = songsAndDuration(playlist.total, state.list.totalDurationMs ?: stats.totalDurationMs)
+                val saves = stats.followers?.takeIf { public }?.let { n ->
+                    if (n == 1L) "1 save" else "${java.text.NumberFormat.getIntegerInstance().format(n)} saves"
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    HeaderMetaText(if (privacy != null) "$privacy • $songs" else songs)
+                    if (public) {
+                        if (saves != null) HeaderMetaText("$saves • ")
+                        Icon(
+                            Icons.Rounded.Public,
+                            contentDescription = stringResource(R.string.detail_playlist_public),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        HeaderMetaText(" • $songs")
+                    } else {
+                        HeaderMetaText(listOfNotNull(privacy, songs).joinToString(" • "))
+                    }
                     if (meta.prompt != null && meta.canEdit && !state.editMode) UpdatePromptedButton(changes)
                 }
                 if (state.editMode) {
@@ -574,6 +707,7 @@ private fun PlaylistHeader(
                         collaborative = meta.collaborative,
                         onSetPublic = actions.onSetPublic,
                         onSetCollaborative = actions.onSetCollaborative,
+                        onSmartReorder = if (meta.mixed) onSmartReorder else null,
                     )
                 } else {
                     DetailActionRow(
@@ -663,6 +797,7 @@ private fun PlaylistItemRow(
     onPlay: (VisibleRow) -> Unit,
     modifier: Modifier = Modifier,
     attr: AudioAttr? = null,
+    selection: RowSelection? = null,
 ) {
     val item = visible.row.item
     val track = item.track
@@ -677,7 +812,17 @@ private fun PlaylistItemRow(
         explicit = track?.explicit ?: episode?.explicit ?: false,
         filterExplicit = state.filterExplicit,
     )
-    val onClick = { onPlay(visible) }
+    val selecting = selection?.selecting == true
+    val onClick = { if (selecting) selection!!.onToggle() else onPlay(visible) }
+    val checkbox: (@Composable () -> Unit)? = if (selecting) {
+        {
+            androidx.compose.material3.Checkbox(
+                checked = selection!!.selected,
+                onCheckedChange = { selection.onToggle() },
+                modifier = Modifier.padding(end = 4.dp),
+            )
+        }
+    } else null
     val editable = playlist.meta.canEdit && !playlist.downloadedCopy
     when {
         track != null -> {
@@ -703,23 +848,49 @@ private fun PlaylistItemRow(
                 downloadState = downloadState,
                 onMoreClick = showActions,
                 onLongClick = showActions,
-                enabled = playable,
-                trailing = if (playlist.meta.mixed) { { BpmKeyBadge(attr) } } else null,
+                // Selecting works on any song (adding to a playlist needs no playback).
+                enabled = playable || selecting,
+                swipeToQueue = !selecting,
+                artworkUrl = selection?.artworkUrl,
+                leading = checkbox,
+                trailing = if (playlist.meta.mixed) { { BpmKeyBadge(attr, track.durationMs) } } else null,
             )
         }
         episode != null -> {
             val showActions = { navigator.showActions(MediaActionTarget.EpisodeTarget(episode)) }
+            Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+            if (checkbox != null) Box(Modifier.padding(start = 12.dp)) { checkbox() }
             EpisodeRow(
                 episode = episode,
                 onClick = onClick,
-                modifier = modifier,
+                modifier = Modifier.weight(1f),
                 isCurrent = state.playback.isCurrent(itemUri),
                 isPlaying = state.playback.isPlayingItem(itemUri),
                 downloadState = downloadState,
                 onLongClick = showActions,
-                enabled = playable,
+                enabled = playable || selecting,
                 onMoreClick = showActions,
             )
+            }
         }
     }
+}
+
+@kotlinx.serialization.Serializable
+internal data class PlaylistStats(val followers: Long? = null, val totalDurationMs: Long? = null)
+
+/** The playlist's saves and full play time (asked again when it changes); empty offline or until known. */
+@Composable
+private fun rememberPlaylistStats(uri: String, revision: String?, offline: Boolean): PlaylistStats {
+    val graph = rememberAppGraph()
+    var stats by remember(uri) { mutableStateOf(PlaylistStats()) }
+    LaunchedEffect(uri, revision, offline) {
+        if (offline) return@LaunchedEffect
+        runCatching {
+            graph.rpc.callOffMain<PlaylistStats>("playlist.stats", kotlinx.serialization.json.buildJsonObject {
+                put("uri", kotlinx.serialization.json.JsonPrimitive(uri))
+            })
+        }.getOrNull()?.let { stats = it }
+    }
+    return stats
 }

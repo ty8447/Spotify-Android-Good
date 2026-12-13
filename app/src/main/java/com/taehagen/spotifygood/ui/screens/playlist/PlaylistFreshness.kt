@@ -69,12 +69,12 @@ internal class PlaylistFreshness(
         if (running) again = true else schedule(Work.REFRESH, settleMs)
     }
 
-    /** The page is on screen (ON_START). */
-    fun onStart() {
+    /** The page is on screen (ON_START). [always]: checked however recently that was done. */
+    fun onStart(always: Boolean = false) {
         started = true
         when {
             pushed -> schedule(Work.REFRESH, 0)
-            checkDue() -> schedule(Work.CHECK, 0)
+            always || checkDue() -> schedule(Work.CHECK, 0)
         }
     }
 

@@ -124,6 +124,7 @@ import com.taehagen.spotifygood.R
 import com.taehagen.spotifygood.data.ResponseCache
 import com.taehagen.spotifygood.data.settings.LibrarySort
 import com.taehagen.spotifygood.data.settings.LibraryView
+import com.taehagen.spotifygood.data.settings.AccountSettingsSync
 import com.taehagen.spotifygood.data.settings.Settings
 import com.taehagen.spotifygood.data.settings.ThemeMode
 import com.taehagen.spotifygood.engine.defaultDeviceName
@@ -185,7 +186,6 @@ import com.taehagen.spotifygood.data.settings.DataSaver
 /** Settings state and actions. Mutations run in the app scope so they finish after navigation. */
 /** Cache keys of catalog pages (album, artist, show, playlist pages, home) with track `playable` flags. */
 private const val PLAYABLE_CACHE_PREFIX = "catalog."
-private const val EXPLICIT_APPLY_TIMEOUT_MS = 15_000L
 
 /**
  * The explicit filter changed: catalog pages (their track `playable` flags) are marked stale,
@@ -248,13 +248,7 @@ class SettingsViewModel(private val graph: AppGraph) : ViewModel() {
      * marked stale (kept for offline display, refetched when next shown online; shown ones reload
      * at once). Library lists and everything else stay as they are.
      */
-    fun setHideExplicit(hide: Boolean) {
-        graph.appScope.launch {
-            graph.settings.update { it.copy(hideExplicit = hide) }
-            graph.engine.awaitSettingsApplied(EXPLICIT_APPLY_TIMEOUT_MS) { it.filterExplicit == hide }
-            invalidatePlayableCatalog(graph.responseCache)
-        }
-    }
+    fun setHideExplicit(hide: Boolean) = graph.accountSettings.set(AccountSettingsSync.EXPLICIT, hide)
 
     fun removeAllDownloads(onDone: () -> Unit) = runInApp(onDone) { graph.downloads.removeAll() }
 
@@ -382,6 +376,10 @@ fun SettingsScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier)
             artistsLoading = false
         }
     }
+    // What Spotify has for the account's own switches, as of now.
+    LaunchedEffect(graph) { graph.accountSettings.refresh() }
+    fun setAccount(attribute: String, on: Boolean) =
+        graph.accountSettings.set(attribute, on) { scope.launch { navigator.showMessage("Spotify didn't save this setting") } }
     fun setRecentlyPlayedArtists(enabled: Boolean) {
         if (artistsSaving || recentlyPlayedArtists == null) return
         artistsSaving = true
@@ -536,7 +534,7 @@ fun SettingsScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier)
             query = query.orEmpty(), onQuery = { query = it }, padding = inner,
             visible = buildSet {
                 addAll(SEARCH_INDEX.map { it.key })
-                addAll(FUTURE_SETTINGS.map { it.key })
+                addAll(ACCOUNT_SWITCHES.map { it.key })
                 if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) remove("dynamic_color")
                 if (downloadLocations.size <= 1 && settings.downloadLocation.isEmpty()) remove("download_location")
                 if (!linksNeedApproval) remove("open_links")
@@ -659,9 +657,9 @@ fun SettingsScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier)
             // Content and display settings page.
             if (activePage == "h_content") {
             item(key = "sub_videos_and_canvas") { SettingsSubsection("Videos and Canvas") }
-            item(key = "music_videos") { VideoSwitch("Music videos", "When off, music videos and live performances play as audio-only.", Icons.Rounded.GraphicEq, NV.musicVideos, "musicVideos") }
-            item(key = "canvas") { VideoSwitch("Canvas", "Short, looping visuals when a song is playing.", Icons.Rounded.GraphicEq, NV.canvas, "canvas") }
-            item(key = "other_videos") { VideoSwitch("Other videos", "When off, video podcasts play as audio-only.", Icons.Rounded.GraphicEq, NV.otherVideos, "otherVideos") }
+            item(key = "music_videos") { VideoSwitch("Music videos", "When off, music videos and live performances play as audio-only.", Icons.Rounded.GraphicEq, NV.musicVideos, "musicVideos") { setAccount(AccountSettingsSync.MUSIC_VIDEOS, it) } }
+            item(key = "canvas") { VideoSwitch("Canvas", "Short, looping visuals when a song is playing.", Icons.Rounded.GraphicEq, NV.canvas, "canvas") { setAccount(AccountSettingsSync.CANVAS, it) } }
+            item(key = "other_videos") { VideoSwitch("Other videos", "When off, video podcasts play as audio-only.", Icons.Rounded.GraphicEq, NV.otherVideos, "otherVideos") { setAccount(AccountSettingsSync.OTHER_VIDEOS, it) } }
             item(key = "sub_content_preferences") { SettingsSubsection("Content preferences") }
             item(key = "explicit") {
                 SwitchPref(
@@ -681,7 +679,7 @@ fun SettingsScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier)
                     onCheckedChange = { v -> vm.update { it.copy(showUnplayable = v) } },
                 )
                         }
-            FutureSettingsGroup("h_content_preferences", navigator::showMessage)
+            accountSwitches("h_content_preferences", settings.accountSwitches, ::setAccount)
             item(key = "sub_display_preferences") { SettingsSubsection("Display preferences") }
             item(key = "nav_button") {
                 ChoicePref(
@@ -774,8 +772,7 @@ fun SettingsScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier)
                                 "Choose which playlists appear on your profile", onClick = { navigator.navigate(Route.ProfilePlaylists) }) }
             item(key = "playlist_privacy") { PrefItem("Playlist privacy", Icons.Rounded.GridView,
                                 "Select your playlists and make them public or private", onClick = { navigator.navigate(Route.PlaylistPrivacy) }) }
-            FutureSettingsGroup("h_privacy_playlist", navigator::showMessage)
-            item(key = "sub_profile_visibility") { SettingsSubsection("Profile visibility") }
+                        item(key = "sub_profile_visibility") { SettingsSubsection("Profile visibility") }
             item(key = "followers") { PrefItem("Followers", Icons.Rounded.Group,
                                 onClick = { navigator.navigate(Route.SocialPeople("followers")) }) }
             item(key = "following") { PrefItem("Following", Icons.Rounded.Group,
@@ -815,13 +812,9 @@ fun SettingsScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier)
             item(key = "others_playing") {
                 SwitchPref(title = "See what others are playing", summary = "Your friends' and groups' listening in the side menu",
                     icon = Icons.Rounded.Group, checked = settings.showFriendActivity,
-                    onCheckedChange = { v -> vm.update { it.copy(showFriendActivity = v) } })
+                    onCheckedChange = { v -> setAccount(AccountSettingsSync.FRIEND_ACTIVITY, v) })
             }
-            item(key = "played_receipts") {
-                PrefItem("Played and saved receipts", Icons.Rounded.Group, summary = "Set for each chat in its Chat settings (Messages › a chat › Settings)",
-                    onClick = { navigator.navigate(Route.Messages) })
-            }
-            FutureSettingsGroup("h_privacy_social", navigator::showMessage)
+            accountSwitches("h_privacy_social", settings.accountSwitches, ::setAccount)
             item(key = "sub_devices_and_spotify_connect") { SettingsSubsection("Devices and Spotify Connect") }
             item(key = "device_name") {
                 PrefItem(
@@ -885,7 +878,7 @@ fun SettingsScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier)
                     summary = stringResource(R.string.shell_settings_autoplay_summary),
                     icon = Icons.Rounded.SpatialAudioOff,
                     checked = settings.autoplay,
-                    onCheckedChange = { v -> vm.update { it.copy(autoplay = v) } },
+                    onCheckedChange = { v -> setAccount(AccountSettingsSync.AUTOPLAY, v) },
                 )
                         }
             item(key = "mono_audio") {
@@ -1362,7 +1355,6 @@ private val SEARCH_INDEX = listOf(
     SettingEntry("play_button_actions", "Actions next to play button", "h_content", "episodes buttons"),
     SettingEntry("blocked_users", "Blocked users", "h_privacy", "block unblock profiles"),
     SettingEntry("others_playing", "See what others are playing", "h_privacy", "friend activity"),
-    SettingEntry("played_receipts", "Played and saved receipts", "h_privacy", "messages chat"),
     SettingEntry("smart_shuffle_option", "Include Smart Shuffle in play modes", "h_playback", "shuffle suggested songs"),
     SettingEntry("shuffle_repeats", "Shuffle", "h_playback", "fewer repeats standard random"),
     SettingEntry("device_broadcast", "Device broadcast status", "h_playback", "other apps status"),
@@ -1412,7 +1404,7 @@ private fun SettingsSearch(
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
     val results = remember(query, visible) {
-        (SEARCH_INDEX + FUTURE_SETTINGS.map { SettingEntry(it.key, it.title, PLANNED_PARENT_SECTION[it.section] ?: it.section, it.words) })
+        (SEARCH_INDEX + ACCOUNT_SWITCHES.map { SettingEntry(it.key, it.title, PLANNED_PARENT_SECTION[it.section] ?: it.section, it.words) })
             .filter { it.key in visible }
             .mapNotNull { entry ->
                 val title = (entry.title as? Int)?.let(context::getString) ?: entry.title.toString()
@@ -1429,9 +1421,7 @@ private fun SettingsSearch(
         LazyColumn(Modifier.fillMaxSize()) {
             items(results, key = { it.first.key + ":" + it.second }) { (entry, title) ->
                 PrefItem(title = title, icon = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                    summary = SETTINGS_SECTIONS.firstOrNull { it.first == entry.section }?.second?.let { section ->
-                        if (FUTURE_SETTINGS.any { it.key == entry.key }) "$section · Coming soon" else section
-                    },
+                    summary = SETTINGS_SECTIONS.firstOrNull { it.first == entry.section }?.second,
                     onClick = { onPick(entry.key, entry.section) })
             }
             if (query.isNotBlank() && results.isEmpty()) item { PrefItem(title = "No matching settings", icon = Icons.Rounded.Search) }
@@ -1489,7 +1479,7 @@ private fun SettingsInlineHeader(title: String) {
 }
 
 @Composable
-private fun SettingsSubsection(title: String) {
+internal fun SettingsSubsection(title: String) {
     Column(Modifier.fillMaxWidth().padding(top = 16.dp)) {
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
         Text(
@@ -1541,10 +1531,11 @@ private val NV = com.taehagen.spotifygood.ui.screens.video.NowPlayingVideo
 
 /** A switch for one of [NV]'s video settings (kept with the video player's own). */
 @Composable
-private fun VideoSwitch(title: String, summary: String, icon: ImageVector, flow: kotlinx.coroutines.flow.MutableStateFlow<Boolean>, key: String) {
+private fun VideoSwitch(title: String, summary: String, icon: ImageVector, flow: kotlinx.coroutines.flow.MutableStateFlow<Boolean>, key: String,
+                        onChange: (Boolean) -> Unit = { NV.set(flow, key, it) }) {
     NV.load(androidx.compose.ui.platform.LocalContext.current)
     val on by flow.collectAsState()
-    SwitchPref(title = title, summary = summary, icon = icon, checked = on, onCheckedChange = { NV.set(flow, key, it) })
+    SwitchPref(title = title, summary = summary, icon = icon, checked = on, onCheckedChange = onChange)
 }
 
 @Composable
@@ -1556,7 +1547,7 @@ private fun VideoQualityPref(title: String, icon: ImageVector, cellular: Boolean
 }
 
 @Composable
-private fun SwitchPref(
+internal fun SwitchPref(
     title: String,
     icon: ImageVector,
     checked: Boolean,
@@ -1754,6 +1745,7 @@ private const val MAX_DEVICE_NAME = 64
  */
 @Composable
 internal fun PrivacySwitches(settings: Settings, update: ((Settings) -> Settings) -> Unit) {
+    val graph = rememberAppGraph()
     var explain by remember { mutableStateOf(false) }
     SwitchPref(
         "Private session", Icons.Rounded.VisibilityOff, settings.privateSession,
@@ -1762,7 +1754,7 @@ internal fun PrivacySwitches(settings: Settings, update: ((Settings) -> Settings
     )
     SwitchPref(
         "Listening activity", Icons.Rounded.Group, settings.listeningActivity && !settings.privateSession,
-        { on -> update { it.copy(listeningActivity = on) } },
+        { on -> graph.accountSettings.set(AccountSettingsSync.LISTENING_ACTIVITY, on) },
         if (settings.privateSession) "Unavailable during a private session." else "Share what you listen to with your followers.",
         enabled = !settings.privateSession,
     )

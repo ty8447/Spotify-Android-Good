@@ -33,6 +33,10 @@ enum class ThemeMode { SYSTEM, DARK, LIGHT }
 @Serializable
 enum class LibraryView { LIST, GRID }
 
+/** How Your Library's "Pins" shelf shows its items (with the shelf on). */
+@Serializable
+enum class PinsLayout { LIST, GRID, COMPACT }
+
 @Serializable
 enum class LibrarySort { RECENT, RECENTLY_ADDED, ALPHABETICAL, CREATOR }
 
@@ -79,6 +83,9 @@ data class Settings(
     val theme: ThemeMode = ThemeMode.SYSTEM,
     val dynamicColor: Boolean = false,
     val libraryView: LibraryView = LibraryView.LIST,
+    /** Spotify's "Pins section": pinned items in their own shelf above the rest (off: on top of the list). */
+    val libraryPinsShelf: Boolean = false,
+    val libraryPinsLayout: PinsLayout = PinsLayout.GRID,
     val librarySort: LibrarySort = LibrarySort.RECENT,
     val showLyricsOnNowPlaying: Boolean = true,
     /** Settings › Reduce animations: autoplaying and moving animations finish at once. */
@@ -100,6 +107,10 @@ data class Settings(
      * account's data is removed.
      */
     val accountExplicitFilter: Boolean = false,
+    /** Account switches without a setting of their own here, by attribute ([AccountSettingsSync]). */
+    val accountSwitches: Map<String, Boolean> = emptyMap(),
+    /** Not a user setting: attributes changed here that the account doesn't have yet (changed offline). */
+    val accountSwitchesPending: Set<String> = emptySet(),
 )
 
 /**

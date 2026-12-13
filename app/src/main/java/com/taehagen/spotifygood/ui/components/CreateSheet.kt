@@ -100,7 +100,7 @@ import kotlin.math.sin
 enum class CreateKind(val title: String, val subtitle: String, val icon: ImageVector, val label: String, val beta: Boolean = false) {
     Playlist("Playlist", "Create a playlist with songs or episodes", Icons.Rounded.MusicNote, "playlist"),
     Collaborative("Collaborative playlist", "Create a playlist together with friends", Icons.Rounded.Groups, "playlist"),
-    Mixed("Mixed playlist", "Mix songs with smooth transitions", Icons.Rounded.Tune, "playlist", beta = true),
+    Mixed("Mixed playlist", "Mix songs with smooth transitions", Icons.Rounded.Tune, "playlist"),
     Blend("Blend", "Combine your friends' tastes into a playlist", Icons.Rounded.JoinInner, ""),
     Prompted("Prompted Playlist", "Generate a playlist that curates and updates", Icons.Rounded.AutoAwesome, "playlist", beta = true),
     Folder("Folder", "Organize your playlists", Icons.Rounded.Folder, "folder"),

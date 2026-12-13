@@ -9,6 +9,7 @@ import com.taehagen.spotifygood.data.SearchType
 import com.taehagen.spotifygood.data.dataOrNull
 import com.taehagen.spotifygood.download.CollectionRef
 import com.taehagen.spotifygood.download.CollectionType
+import com.taehagen.spotifygood.model.MixTransition
 import com.taehagen.spotifygood.model.DownloadState
 import com.taehagen.spotifygood.model.Playlist
 import com.taehagen.spotifygood.model.PlaylistItem
@@ -278,7 +279,7 @@ internal class PlaylistViewModel(graph: AppGraph, private val uri: String) : Det
         viewModelScope,
         shown = ::refreshableRevision,
         online = { graph.engineReach() == EngineReach.ONLINE },
-        fetchRevision = { graph.catalog.playlistRevision(uri) },
+        fetchRevision = ::serverRevision,
         refresh = ::refreshFromServer,
     )
 
@@ -533,7 +534,17 @@ internal class PlaylistViewModel(graph: AppGraph, private val uri: String) : Det
     }
 
     /** The page is on screen (ON_START): its revision is checked, a change pushed meanwhile shows. */
-    fun onScreenStarted() = freshness.onStart()
+    fun onScreenStarted() = freshness.onStart(always = data.value.dataOrNull()?.hasTransitions == true)
+
+    /**
+     * The playlist's revision on the server. Editing a mixed playlist's transitions doesn't change
+     * it: there the songs are compared, and other transitions count as another revision.
+     */
+    private suspend fun serverRevision(): String? {
+        if (data.value.dataOrNull()?.hasTransitions != true) return graph.catalog.playlistRevision(uri)
+        val page = graph.catalog.playlistPage(uri, 0, PAGE_SIZE)
+        return if (data.value.dataOrNull()?.startsWith(page.items) == false) "${page.revision}+transitions" else page.revision
+    }
 
     /** The page left the screen or the app went to the background (ON_STOP): nothing refreshes. */
     fun onScreenStopped() = freshness.onStop()
@@ -669,7 +680,8 @@ internal class PlaylistViewModel(graph: AppGraph, private val uri: String) : Det
     private suspend fun buildListUi(playlist: PlaylistData?, query: String, sort: TrackSort): PlaylistListUi {
         if (playlist == null) return PlaylistListUi()
         val tokens = searchTokens(query)
-        val duration = if (playlist.allLoaded) playlist.rows.sumOf { it.durationMs } else null
+        // Spotify's total leaves out what can't play here (songs unavailable in the country).
+        val duration = if (playlist.allLoaded) playlist.rows.filter { it.item.track?.playable ?: it.item.episode?.playable ?: false }.sumOf { it.durationMs } else null
         val sortActive = sort != TrackSort.CUSTOM
         if (tokens.isEmpty() && !sortActive) {
             return PlaylistListUi(playlist.rows.mapIndexed(::VisibleRow), filterActive = false, totalDurationMs = duration)
@@ -1045,6 +1057,20 @@ internal class PlaylistViewModel(graph: AppGraph, private val uri: String) : Det
         refreshLoaded(force = false)
     }
 
+    /** A song's transition into the next was saved ([TransitionEditor]): shown at once. */
+    fun transitionSaved(uid: String?, transition: MixTransition?) {
+        data.value.dataOrNull()?.let { playlist ->
+            val rows = playlist.rows.map { if (uid != null && it.item.uid == uid) PlaylistRow(it.key, it.item.copy(transition = transition)) else it }
+            data.value = LoadState.Ready(playlist.copy(rows = rows))
+        }
+        viewModelScope.launch { graph.catalog.markPlaylistStale(uri) }
+    }
+
+    /** The order changed on the server (Smart Reorder): the rows are fetched again in place. */
+    fun reordered() {
+        viewModelScope.launch { refreshFromServer() }
+    }
+
     private fun canApplyServerRows(): Boolean = pendingMutations == 0 && !dragging
 
     private fun mutationFailureMessage(error: Exception): Int = when {
@@ -1119,13 +1145,15 @@ internal suspend fun fetchLoadedRange(loaded: Int, pageSize: Int, fetch: suspend
 internal fun refreshedRowCount(playlist: PlaylistData, needsAll: Boolean): Int =
     if (needsAll && playlist.allLoaded) Int.MAX_VALUE else playlist.rows.size
 
-/** The loaded rows begin with [items] (same items, same playable flags). */
+private val PlaylistData.hasTransitions: Boolean get() = rows.any { it.item.transition != null }
+
+/** The loaded rows begin with [items] (same items, playable flags and transitions). */
 private fun PlaylistData.startsWith(items: List<PlaylistItem>): Boolean {
     if (rows.size < items.size) return false
     return items.indices.all { i ->
         val row = rows[i].item
         val item = items[i]
-        row.uri == item.uri && row.playableFlag == item.playableFlag
+        row.uri == item.uri && row.playableFlag == item.playableFlag && row.transition?.raw == item.transition?.raw
     }
 }
 

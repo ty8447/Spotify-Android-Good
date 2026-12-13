@@ -304,6 +304,17 @@ fun MainScaffold(shell: ShellViewModel, modifier: Modifier = Modifier) {
         }
     }
 
+    // Starting a radio opens its playlist page, like Spotify (from a sheet, an artist page or the
+    // player, which closes so the page is in view).
+    LaunchedEffect(navigator) {
+        graph.player.radioOpened.collect { uri ->
+            navigator.closeQueue()
+            navigator.closeLyrics()
+            navigator.closeNowPlaying()
+            navigator.navigate(com.taehagen.spotifygood.ui.navigation.Route.Playlist(uri))
+        }
+    }
+
     // "More devices" in Android's output switcher (LinkActivity, ACTION_TRANSFER_MEDIA).
     LaunchedEffect(navigator) {
         shell.pendingOpenDevices.collect { navigator.openDevices() }

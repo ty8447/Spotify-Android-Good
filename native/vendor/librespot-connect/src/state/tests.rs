@@ -3602,3 +3602,45 @@ fn fewer_repeats_shuffles_recent_plays_last() {
     state.handle_shuffle(false).unwrap();
     assert_eq!(next_uids(&state), uids(1..30));
 }
+
+// a track the player refused, reached going forward or with previous (Spirc marks it and skips
+// on): previous goes on to the track before it, never back to it (it was refused again and
+// skipped forward, to the track previous was pressed on, so previous never got past it)
+#[test]
+fn previous_passes_over_a_refused_track() {
+    let refuse = |state: &mut ConnectState| {
+        let uri = state.current_track(|t| t.uri.clone());
+        state.mark_unavailable(&SpotifyUri::from_uri(&uri).unwrap()).unwrap();
+    };
+    let current = |state: &ConnectState| state.current_track(|t| t.uid.clone());
+
+    // going forward: uid2 is refused and skipped
+    let (_rt, mut state) = state(20);
+    assert_eq!(play_through(&mut state, 2), ["uid1", "uid2"]);
+    refuse(&mut state);
+    assert_eq!(play_through(&mut state, 1), ["uid3"]);
+    assert_eq!(prev_uids(&state), ["uid0", "uid1"]);
+    state.prev_track().unwrap();
+    assert_eq!(current(&state), "uid1");
+    // nor does it come back going forward again
+    assert_eq!(play_through(&mut state, 1), ["uid3"]);
+
+    // with previous: uid2 was played, then refused when previous went back to it
+    let (_rt, mut state) = self::state(20);
+    assert_eq!(play_through(&mut state, 3), ["uid1", "uid2", "uid3"]);
+    state.prev_track().unwrap();
+    assert_eq!(current(&state), "uid2");
+    refuse(&mut state);
+    // Spirc goes on back (skip_back_past_refused)
+    state.prev_track().unwrap();
+    assert_eq!(current(&state), "uid1");
+    assert_eq!(next_uids(&state)[..2], ["uid3", "uid4"]);
+
+    // only refused tracks before it: nothing changes (Spirc skips forward)
+    let (_rt, mut state) = self::state(20);
+    assert_eq!(play_through(&mut state, 1), ["uid1"]);
+    state.prev_track().unwrap();
+    refuse(&mut state);
+    assert!(state.prev_track().unwrap().is_none());
+    assert_eq!(current(&state), "uid0");
+}

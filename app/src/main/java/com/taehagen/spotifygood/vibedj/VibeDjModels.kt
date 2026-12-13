@@ -32,7 +32,15 @@ data class DjState(
  * "collection" | "track"), with what the picker shows of it.
  */
 @Serializable
-data class DjPick(val uri: String, val name: String, val kind: String, val image: String? = null, val detail: String? = null)
+data class DjPick(
+    val uri: String,
+    val name: String,
+    val kind: String,
+    val image: String? = null,
+    val detail: String? = null,
+    /** A song chosen from inside a playlist or album: that list's uri. */
+    val from: String? = null,
+)
 
 @Serializable
 data class DjSourceInfo(val kind: String = "", val name: String? = null)
@@ -112,6 +120,8 @@ data class DjPrefs(
     val fx: List<String> = DjFx.entries.map { it.id },
     /** Analyze the songs that could follow the next one early, and avoid dead ends. */
     val planAhead: Boolean = true,
+    /** The event the set plays for ([DjEvent]); "any": no preference. */
+    val event: String = "any",
 )
 
 /** [help]: what it does and an example (shown on a long press). */
@@ -147,6 +157,22 @@ enum class DjSource(val id: String, val label: String, val unavailable: String) 
     RADIO("radio", "Spotify radio", "it needs a connection"),
 }
 
+/** The kind of event: songs that suit it are mixed in first. */
+enum class DjEvent(val id: String, val label: String, val help: Pair<String, String>) {
+    ANY("any", "Any", "No preference: songs are chosen by how well they mix." to "A playlist you already trust."),
+    WARM_UP("warmUp", "Warm-up", "Mid-tempo (110–124 BPM), easy grooves that don't peak too soon." to "The first hour, as people arrive."),
+    CLUB("club", "Club", "Peak time: a steady four-on-the-floor kick at 120–130 BPM, hitting hard." to "A dance floor at midnight."),
+    FESTIVAL("festival", "Festival", "Big-room: fast (126–150 BPM), hard and bright, made for drops." to "A main stage or a big-room EDM set."),
+    PARTY("party", "Party", "Upbeat and busy songs of any style, 95–130 BPM." to "A house party or a pregame."),
+    HIP_HOP("hipHop", "Hip-hop", "Rap over half-time and boom-bap beats (80–105 BPM, or double-time)." to "A hip-hop night or a car ride."),
+    WORKOUT("workout", "Workout", "Fast, driving and busy, 120–150 BPM." to "A run or a gym session."),
+    LATE_NIGHT("lateNight", "Late night", "Deep and steady four-on-the-floor, few vocals, nothing harsh." to "After-hours, 2 a.m."),
+    CASUAL("casual", "Casual", "Mid-tempo, smooth songs that keep a good mood without taking over." to "Friends hanging out, a barbecue."),
+    LOUNGE("lounge", "Lounge", "Slower (80–115 BPM) and soft." to "A bar or a chill evening."),
+    BACKGROUND("background", "Dinner", "Soft, gentle songs with few vocals, so people can talk over them." to "A dinner party."),
+    FOCUS("focus", "Focus", "Mostly instrumental and calm." to "Working or studying."),
+}
+
 /** The energy arcs, with what each does and an example (long press). */
 enum class DjArc(val id: String, val label: String, val help: Pair<String, String>) {
     STEADY("steady", "Keep the vibe", "Picks songs close to the energy of what's playing, so the room stays where it is." to "A dinner playlist stays mellow all night."),
@@ -156,4 +182,5 @@ enum class DjArc(val id: String, val label: String, val help: Pair<String, Strin
 }
 
 @Serializable
-data class DjCacheInfo(val tracks: Int = 0, val bytes: Long = 0)
+/** Analyzed songs, their size, and how many have the newer sound fingerprint (the rest are redone in the background). */
+data class DjCacheInfo(val tracks: Int = 0, val bytes: Long = 0, val withSound: Int = 0)

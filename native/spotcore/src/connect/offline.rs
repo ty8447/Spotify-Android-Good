@@ -192,6 +192,14 @@ pub(crate) fn handoff_with(
             tracks: None,
         }),
         streamed,
+        // (cleared by take_over when the network is gone)
+        rejoin: uri::is_resolvable_context(&s.context_uri).then(|| Continuation {
+            context_uri: s.context_uri.clone(),
+            start_uri: None,
+            smart_shuffle: s.smart_shuffle,
+            order: order.clone(),
+            tracks: None,
+        }),
     })
 }
 
@@ -292,7 +300,10 @@ fn hand_back_allowed() -> bool {
 /// on) while this device plays (or paused) a downloaded track: the queue takes the Player over as
 /// it is, without a gap (see [`handoff`]), before anything pauses it. The Spirc lets go of the
 /// Player first, no restore point is kept. Returns whether it did.
-pub(crate) fn take_over(generation: u64) -> bool {
+///
+/// `rejoin`: the network is still up (the session is rebuilt): Spirc takes the playback back at
+/// the next track change once the session is back (see [`Adoption::rejoin`]).
+pub(crate) fn take_over(generation: u64, rejoin: bool) -> bool {
     let Some((spirc, snap)) = hub::link_snapshot(generation) else {
         events::emit(events::PLAYBACK_SIGNAL, &serde_json::json!({
             "kind": "offlineHandoff", "reason": "noSnapshot"
@@ -302,7 +313,7 @@ pub(crate) fn take_over(generation: u64) -> bool {
     let now = now_ms();
     // A streamed current track whose data is all in the Player plays on too.
     let buffered = engine::player_host::player().and_then(|p| p.fully_buffered()).and_then(|u| u.to_uri().ok());
-    let Some(adoption) = handoff_with(&snap, downloads::is_downloaded, buffered.as_deref(), now) else {
+    let Some(mut adoption) = handoff_with(&snap, downloads::is_downloaded, buffered.as_deref(), now) else {
         let downloaded_current = snap.track.as_ref().is_some_and(|t| downloads::is_downloaded(&t.uri));
         events::emit(events::PLAYBACK_SIGNAL, &serde_json::json!({
             "kind": "offlineHandoff", "reason": "noEligibleTrack",
@@ -316,12 +327,16 @@ pub(crate) fn take_over(generation: u64) -> bool {
         }));
         return false;
     }
+    if !rejoin {
+        adoption.rejoin = None;
+    }
     // From now on the dying Spirc doesn't pause or stop the Player.
     spirc.release_player();
     log::info!("the downloads play on offline ({} tracks)", adoption.uris.len());
     events::emit(events::PLAYBACK_SIGNAL, &serde_json::json!({
         "kind": "offlineHandoff", "reason": "adopted",
-        "trackCount": adoption.uris.len(), "streamedCurrent": adoption.streamed
+        "trackCount": adoption.uris.len(), "streamedCurrent": adoption.streamed,
+        "rejoin": adoption.rejoin.is_some()
     }));
     let action = QUEUE.lock().adopt(adoption, now);
     if let Some(action) = action {

@@ -187,6 +187,8 @@ pub(crate) struct OfflineQueue {
     outside: Vec<usize>,
     /// The driver: a visible online session is up, the window's end hands back to Spirc.
     hand_back: bool,
+    /// See [`Adoption::rejoin`] (kept until a load or a shuffle toggle changes the window).
+    rejoin: Option<Continuation>,
     /// The speed the app's sink plays at, in thousandths (podcasts; see `connect::set_speed`):
     /// positions extrapolate with it. Kept across loads and resets.
     speed_milli: u64,
@@ -225,6 +227,11 @@ pub(crate) struct Adoption {
     /// on (seeks within it too), but it is never loaded again offline: the queue doesn't go back
     /// to it (it counts as unavailable).
     pub streamed: bool,
+    /// Handed over while the network was up (the session was rebuilt, it comes back within
+    /// seconds): the context to go back to Spirc in at the next track change once it is back
+    /// (`start_uri` set then), instead of playing the whole downloaded window offline. Before,
+    /// the Player stopped for the reconnect (3 to 7 s of silence on a downloaded track).
+    pub rejoin: Option<Continuation>,
 }
 
 impl Default for OfflineQueue {
@@ -261,6 +268,7 @@ impl Default for OfflineQueue {
             notice: None,
             outside: Vec::new(),
             hand_back: false,
+            rejoin: None,
             speed_milli: 1000,
         }
     }
@@ -494,6 +502,9 @@ impl OfflineQueue {
         }
         let from = if self.order.is_empty() { None } else { Some(self.pos) };
         let next = self.next_context_pos(from);
+        if let Some(c) = self.rejoin_at(from, next) {
+            return self.back_to_spirc(&c, play);
+        }
         let goes_on = self.goes_on_after().cloned();
         if let Some(c) = goes_on.as_ref().filter(|_| self.hand_back) {
             return self.back_to_spirc(c, play);
@@ -508,6 +519,18 @@ impl OfflineQueue {
                 self.stop_at_end()
             }
         }
+    }
+
+    /// See [`Adoption::rejoin`]: the session is back and the queue goes on to the context track
+    /// at `next` (not wrapping, not a track from outside the context): Spirc goes on there.
+    fn rejoin_at(&self, from: Option<usize>, next: Option<usize>) -> Option<Continuation> {
+        let rejoin = self.rejoin.as_ref().filter(|_| self.hand_back)?;
+        let p = next.filter(|&p| from.is_none_or(|f| p > f))?;
+        let idx = *self.order.get(p)?;
+        if self.outside.contains(&idx) {
+            return None;
+        }
+        Some(Continuation { start_uri: Some(self.items.get(idx)?.uri.clone()), ..rejoin.clone() })
     }
 
     /// Where Spirc goes on (online, see [`OfflineQueue::set_hand_back`]) if the queue advances now:
@@ -580,6 +603,7 @@ impl OfflineQueue {
     /// The hand-back couldn't be sent: the window goes on (wraps) or stops as without one.
     pub fn hand_back_failed(&mut self, auto: bool, now_ms: i64) -> Action {
         self.continuation = None;
+        self.rejoin = None;
         self.restart = None;
         self.window_ended = None;
         let play = self.play_intent;
@@ -682,6 +706,7 @@ impl OfflineQueue {
     pub fn set_shuffle(&mut self, enabled: bool, seed: u64) {
         // Another order: the window no longer ends where its context continues.
         self.continuation = None;
+        self.rejoin = None;
         self.window_ended = None;
         if self.items.is_empty() {
             self.shuffle = enabled;
@@ -865,6 +890,7 @@ impl OfflineQueue {
         self.shuffle = a.shuffle;
         self.continuation = a.continuation;
         self.restart = a.restart;
+        self.rejoin = a.rejoin;
         self.outside = a.outside;
         let Some(request) = request else { return Some(load) };
         self.pending_loads = self.pending_loads.saturating_sub(1);
@@ -1693,6 +1719,48 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_hands_back_to_spirc_at_the_next_track() {
+        let rejoin = Continuation {
+            context_uri: "spotify:playlist:p".into(),
+            start_uri: None,
+            smart_shuffle: false,
+            order: Some(vec!["a".into()]),
+            tracks: None,
+        };
+        let adopted = |q: &mut OfflineQueue| {
+            q.on_event(Event::RequestId(7), 0);
+            q.adopt(Adoption { rejoin: Some(rejoin.clone()), ..adoption(4, 1) }, 0);
+        };
+        // the session isn't back yet: the downloads play on offline
+        let mut q = OfflineQueue::default();
+        adopted(&mut q);
+        assert_eq!(load_uri(&q.on_event(Event::EndOfTrack(7), 1_000).action).as_deref(), Some("spotify:track:2"));
+        // back: at the end of the song (or a Next) Spirc goes on with the context at the next one
+        for skip in [false, true] {
+            let mut q = OfflineQueue::default();
+            adopted(&mut q);
+            q.set_hand_back(true);
+            let action = if skip { q.next(1_000) } else { q.on_event(Event::EndOfTrack(7), 1_000).action };
+            let Some(Action::HandBack(back)) = action else { panic!("hand back: {action:?}") };
+            assert_eq!(back.start_uri.as_deref(), Some("spotify:track:2"));
+            assert_eq!(back.order, rejoin.order);
+            assert!(back.play);
+        }
+        // a song queued by the user plays first (from the window)
+        let mut q = OfflineQueue::default();
+        q.on_event(Event::RequestId(7), 0);
+        q.adopt(Adoption { rejoin: Some(rejoin.clone()), user_queued: vec![2], outside: vec![2], ..adoption(4, 1) }, 0);
+        q.set_hand_back(true);
+        assert_eq!(load_uri(&q.on_event(Event::EndOfTrack(7), 1_000).action).as_deref(), Some("spotify:track:2"));
+        // not after a shuffle toggle (another order)
+        let mut q = OfflineQueue::default();
+        adopted(&mut q);
+        q.set_hand_back(true);
+        q.set_shuffle(true, 1);
+        assert!(!matches!(q.next(1_000), Some(Action::HandBack(_))));
+    }
+
+    #[test]
     fn a_window_that_ends_offline_goes_on_in_spirc_once_the_session_is_back() {
         let continuation = Continuation {
             context_uri: "spotify:playlist:p".into(),
@@ -1973,6 +2041,7 @@ mod tests {
             continuation: None,
             restart: None,
             streamed: false,
+            rejoin: None,
         }
     }
 

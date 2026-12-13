@@ -229,6 +229,9 @@ dependencies {
     implementation(libs.androidx.lifecycle.service)
     implementation(libs.androidx.navigation.compose)
     implementation(libs.androidx.media3.session)
+    // Android Auto Now Playing with a "playing from" header (NowPlayingCarService).
+    implementation(libs.androidx.car.app)
+    implementation(libs.androidx.media)
     implementation(libs.androidx.media3.common)
     // Music videos and video podcasts (HLS + Widevine), played in-app.
     implementation(libs.androidx.media3.exoplayer)

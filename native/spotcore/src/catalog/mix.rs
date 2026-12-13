@@ -21,6 +21,80 @@ use std::time::{Duration, Instant};
 
 pub(crate) const MIX_STATE: i32 = 225;
 pub(crate) const VOCAL_ACTIVITY: i32 = 218;
+/// Extended metadata `CUEPOINTS` (28): Spotify's own best places to mix a song out and in
+/// (`Cuepoints{1: best_fade_in, 2: best_fade_out, 3: fade_ins, 4: fade_outs}`, each
+/// `Cuepoint{1: position_ms, 2: float tempo_bpm, 3: origin, 4: double confidence}`).
+pub(crate) const CUEPOINTS: i32 = 28;
+
+/// One of Spotify's mix points.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Cue {
+    pub ms: f64,
+    pub bpm: f32,
+    pub confidence: f64,
+}
+
+/// A song's mix points: where it's best mixed into (`fade_in`) and out of (`fade_out`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Cues {
+    pub best_in: Option<Cue>,
+    pub best_out: Option<Cue>,
+    pub ins: Vec<Cue>,
+    pub outs: Vec<Cue>,
+}
+
+pub(crate) fn parse_cues(b: &[u8]) -> Option<Cues> {
+    let cue = |m: &[u8]| {
+        let f = fields(m);
+        let ms = f.iter().find(|x| x.0 == 1).map(|x| x.1 as i64 as f64)?;
+        Some(Cue {
+            ms,
+            bpm: f.iter().find(|x| x.0 == 2).map_or(0.0, |x| f32::from_bits(x.1 as u32)),
+            confidence: f.iter().find(|x| x.0 == 4).map_or(0.0, |x| f64::from_bits(x.1)),
+        })
+    };
+    let f = fields(b);
+    let one = |n: u32| f.iter().find(|x| x.0 == n).and_then(|x| cue(x.2));
+    let many = |n: u32| f.iter().filter(|x| x.0 == n).filter_map(|x| cue(x.2)).collect::<Vec<_>>();
+    let c = Cues { best_in: one(1), best_out: one(2), ins: many(3), outs: many(4) };
+    (c.best_in.is_some() || c.best_out.is_some() || !c.ins.is_empty() || !c.outs.is_empty()).then_some(c)
+}
+
+static CUES: LazyLock<Mutex<HashMap<String, Option<Cues>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Spotify's mix points of the songs not asked for yet (100 to a request); cached.
+pub(crate) async fn cues_many(session: &Session, uris: &[String]) {
+    let missing: Vec<String> = {
+        let m = CUES.lock();
+        uris.iter().filter(|u| u.starts_with("spotify:track:") && !m.contains_key(*u)).cloned().collect()
+    };
+    for chunk in missing.chunks(100) {
+        let Ok(raw) = metadata::fetch_extension_raw(session, CUEPOINTS, chunk).await else { return };
+        let mut m = CUES.lock();
+        if m.len() > 4_000 {
+            m.clear();
+        }
+        for u in chunk {
+            let c = raw.found.get(u).and_then(|b| parse_cues(b));
+            if let Some(c) = &c {
+                crate::dj::store::save_cues(u, c);
+            }
+            m.insert(u.clone(), c);
+        }
+    }
+}
+
+/// The cached mix points of `uri` (no request).
+pub(crate) fn cues_cached(uri: &str) -> Option<Cues> {
+    if let Some(c) = CUES.lock().get(uri) {
+        return c.clone();
+    }
+    let c = crate::dj::store::load_cues(uri)?;
+    CUES.lock().insert(uri.to_string(), Some(c.clone()));
+    Some(c)
+}
 pub(crate) const RECIPE_KEY: &str = "automix.auto_transition_recipe";
 
 /// How the songs meet (Spotify's `PresetType`).
@@ -49,6 +123,46 @@ pub(crate) struct Recipe {
     pub beatmatched: bool,
     pub preset: Preset,
     pub preset_id: u32,
+    /// The transition as stored (base64 `Transition`): sent back as the old one when it's edited.
+    pub raw: String,
+    /// Edited by someone (`is_preset_id_override` or `is_overlap_override`), not Spotify's Auto.
+    pub custom: bool,
+    /// Overlap length in bars (`duration_bars`), 0 when unknown.
+    pub bars: u32,
+    /// The styles playing, each layer's override or else the preset's own (see [`preset_styles`]).
+    pub styles: Styles,
+}
+
+/// A transition's layers, as Spotify's editor shows them (style ids of `VolumeStyle`, `EqStyle`,
+/// `FilterFxStyle`, `FxStyle`, `LoopingStyle`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Styles {
+    pub volume: i32,
+    pub eq: i32,
+    pub filter: i32,
+    pub fx: i32,
+    pub looping: i32,
+}
+
+/// Each preset's own layers (read off Spotify's transition editor): volume, EQ, filter, effects,
+/// looping. Fade 1, Blend 2, Rise 3, Melt 4, Slam 11, Wave 17, Dissolve 20, Surge 21, Afterglow 22;
+/// 0 is "No transition".
+pub(crate) fn preset_styles(id: u32) -> Styles {
+    let s = |volume, eq, filter, fx| Styles { volume, eq, filter, fx, looping: 0 };
+    match id {
+        0 => s(0, 0, 0, 0),
+        2 => s(7, 1, 0, 0),
+        3 => s(7, 10, 13, 0),
+        4 => s(5, 4, 7, 0),
+        11 => s(1, 0, 0, 0),
+        17 => s(7, 4, 11, 0),
+        20 => s(9, 10, 14, 5),
+        21 => s(9, 10, 14, 3),
+        22 => s(6, 4, 0, 1),
+        // Fade, and Spotify's other (older) presets.
+        _ => s(6, 4, 0, 0),
+    }
 }
 
 /// Decodes an `automix.auto_transition_recipe` value.
@@ -76,6 +190,18 @@ pub(crate) fn decode_recipe(value: &str) -> Option<Recipe> {
         _ => Preset::Fade,
     };
     let speed = |n: u32| f64::from(float(n, 1.0)).clamp(0.5, 2.0);
+    let flag = |n: u32| top.iter().any(|x| x.0 == n && x.2.is_empty() && x.1 != 0);
+    let preset_id = preset.iter().find(|x| x.0 == 1).map_or(0, |x| x.1 as u32);
+    // A layer override: `XStyle{1: id}` (an empty message is style 0).
+    let layer = |n: u32| preset.iter().find(|x| x.0 == n).map(|x| fields(x.2).iter().find(|y| y.0 == 1).map_or(0, |y| y.1 as u32 as i32));
+    let base = preset_styles(preset_id);
+    let styles = Styles {
+        volume: layer(3).unwrap_or(base.volume),
+        eq: layer(4).unwrap_or(base.eq),
+        filter: layer(5).unwrap_or(base.filter),
+        fx: layer(12).unwrap_or(base.fx),
+        looping: layer(16).unwrap_or(base.looping),
+    };
     Some(Recipe {
         a_uri: text(10),
         b_uri: text(11),
@@ -88,7 +214,11 @@ pub(crate) fn decode_recipe(value: &str) -> Option<Recipe> {
         bpm_b: float(17, 0.0),
         beatmatched,
         preset: preset_kind,
-        preset_id: preset.iter().find(|x| x.0 == 1).map_or(0, |x| x.1 as u32),
+        preset_id,
+        raw: v.to_string(),
+        custom: flag(3) || flag(4),
+        bars: overlap.iter().find(|x| x.0 == 8).map_or(0, |x| x.1 as u32),
+        styles,
     })
 }
 
@@ -105,9 +235,21 @@ pub(crate) fn remember(r: &Recipe) {
     }
 }
 
-/// The stored transition from `a` into `b`, if any.
+/// The stored transition from `a` into `b`, if any (an edit being previewed comes first).
 pub(crate) fn recipe(a: &str, b: &str) -> Option<Recipe> {
-    RECIPES.lock().get(&(a.to_string(), b.to_string())).cloned()
+    let key = (a.to_string(), b.to_string());
+    if let Some(r) = PREVIEW.lock().as_ref().filter(|(k, at, _)| *k == key && at.elapsed() < PREVIEW_TTL).map(|p| p.2.clone()) {
+        return Some(r);
+    }
+    RECIPES.lock().get(&key).cloned()
+}
+
+/// A transition being tried in the editor (not saved): played in place of the stored one for a while.
+static PREVIEW: LazyLock<Mutex<Option<((String, String), Instant, Recipe)>>> = LazyLock::new(|| Mutex::new(None));
+const PREVIEW_TTL: Duration = Duration::from_secs(120);
+
+pub(crate) fn set_preview(r: Option<Recipe>) {
+    *PREVIEW.lock() = r.map(|r| ((r.a_uri.clone(), r.b_uri.clone()), Instant::now(), r));
 }
 
 static MIXED: LazyLock<Mutex<HashMap<String, (Instant, bool)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -156,7 +298,7 @@ pub(crate) async fn mixed(session: &Session, uris: &[String]) -> HashSet<String>
 /// Extended metadata `VOCAL_ACTIVITY` (218): `VocalActivity{1: float source_sample_rate_hz, 2:
 /// smoothing_window_size, 3: first_window_sample_start, 4: samples_between_windows, 5: repeated
 /// int32 vocal_activity_probabilities (0–100)}`.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Vocals {
     pub start_ms: f64,
     pub step_ms: f64,
@@ -217,6 +359,9 @@ pub(crate) async fn vocals(session: &Session, uri: &str) -> Option<Vocals> {
     }
     let raw = metadata::fetch_extension_raw(session, VOCAL_ACTIVITY, &[uri.to_string()]).await.ok()?;
     let v = raw.found.get(uri).and_then(|b| parse_vocals(b));
+    if let Some(v) = &v {
+        crate::dj::store::save_vocals(uri, v);
+    }
     let mut m = VOCALS.lock();
     if m.len() > 2_000 {
         m.clear();
@@ -238,14 +383,24 @@ pub(crate) async fn vocals_many(session: &Session, uris: &[String]) {
             m.clear();
         }
         for u in chunk {
-            m.insert(u.clone(), raw.found.get(u).and_then(|b| parse_vocals(b)));
+            let v = raw.found.get(u).and_then(|b| parse_vocals(b));
+            if let Some(v) = &v {
+                crate::dj::store::save_vocals(u, v);
+            }
+            m.insert(u.clone(), v);
         }
     }
 }
 
 /// The cached vocal activity of `uri` (no request).
+/// Kept with the song's analysis once fetched, so an offline set still knows where the lines are.
 pub(crate) fn vocals_cached(uri: &str) -> Option<Vocals> {
-    VOCALS.lock().get(uri).cloned().flatten()
+    if let Some(v) = VOCALS.lock().get(uri) {
+        return v.clone();
+    }
+    let v = crate::dj::store::load_vocals(uri)?;
+    VOCALS.lock().insert(uri.to_string(), Some(v.clone()));
+    Some(v)
 }
 
 /// Extended-metadata 222 (the APK's AudioAttributesV2): `{1: bpm (double), 2: Key{1: key, 2:

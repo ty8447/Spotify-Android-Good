@@ -260,6 +260,11 @@ pub(crate) struct Engine {
     /// Loop roll: the captured beat of A, how much of it is captured, the play position.
     loop_buf: Vec<f32>,
     loop_pos: usize,
+    /// The loop's current slice length (frames): a new one starts its repeats from the slice start.
+    loop_len: usize,
+    /// Where in the captured slice its first hit is (frames): repeats start there, not on empty
+    /// space before it ("the first loop stutters").
+    loop_off: usize,
     /// Brake and spinback: the read position (frames) in `loop_buf`, once the move has begun.
     vinyl_x: Option<f64>,
     post_frames: u64,
@@ -290,11 +295,28 @@ impl Default for Engine {
             reverb_send: 0.0,
             loop_buf: Vec::new(),
             loop_pos: 0,
+            loop_len: 0,
+            loop_off: 0,
             vinyl_x: None,
             post_frames: 0,
             join_done: 0,
         }
     }
+}
+
+
+/// The first hit in a captured slice (interleaved stereo): within its first `within` frames, the
+/// 1 ms window whose level rises most over the one before. 0 when it starts on the hit.
+fn first_hit(buf: &[f32], within: usize) -> usize {
+    let w = (FRAMES_PER_MS as usize).max(1);
+    let level = |k: usize| buf.get(k * 2 * w..(k + 1) * 2 * w).map_or(0.0, |s| s.iter().map(|v| v * v).sum::<f32>());
+    let n = within / w;
+    let peak = (0..=n).map(level).fold(0.0f32, f32::max);
+    // Already on a hit (the slice starts loud): leave it.
+    if level(0) >= 0.5 * peak {
+        return 0;
+    }
+    (1..=n).max_by(|a, b| (level(*a) - level(a - 1)).total_cmp(&(level(*b) - level(b - 1)))).map_or(0, |k| k * w)
 }
 
 fn smooth(x: f32) -> f32 {
@@ -338,7 +360,8 @@ pub(crate) fn automation(style: Style, p: f32, beat: f32, swap: f32) -> (Fx, Fx,
             // the swap on the last downbeat, its fader goes with its bass).
             let s = swap_at;
             let bass = smooth((p - (s - beat)) / beat);
-            let down = 0.8f32.max(s - beat).min(1.0 - beat);
+            // A pickup swap (the bass over on the first downbeat): it dies away from there.
+            let down = if s <= 1.5 * beat { s } else { 0.8f32.max(s - beat).min(1.0 - beat) };
             let a = Fx {
                 gain: if p < down { 1.0 } else { fade_out((p - down) / (1.0 - down)) },
                 low_db: -40.0 * bass,
@@ -373,8 +396,169 @@ pub(crate) fn automation(style: Style, p: f32, beat: f32, swap: f32) -> (Fx, Fx,
             let b = Fx { gain: fade_in(p / (2.0 * beat)), low_db: -12.0 * (1.0 - smooth(p / 0.5)), ..Fx::FLAT };
             (a, b, if p < beat { 1.0 } else { 0.0 })
         }
-        Style::Cut => (Fx { gain: 1.0 - p, ..Fx::FLAT }, Fx { gain: p, ..Fx::FLAT }, 0.0),
+        // Equal power, the next song up three times as fast: a linear swap dipped mid-way (heard
+        // as a click on the cut).
+        Style::Cut => (Fx { gain: fade_out(p), ..Fx::FLAT }, Fx { gain: fade_in(3.0 * p), ..Fx::FLAT }, 0.0),
     }
+}
+
+fn ramp(p: f32, from: f32, to: f32) -> f32 {
+    if to <= from {
+        return if p >= from { 1.0 } else { 0.0 };
+    }
+    ((p - from) / (to - from)).clamp(0.0, 1.0)
+}
+
+/// Echo delay of a Spotify effects layer, in beats (`FxStyle`: ½, ¾ or 1 beat).
+pub(crate) fn layer_echo_beats(fx: i32) -> Option<f64> {
+    match fx {
+        4 | 5 | 8 => Some(0.5),
+        6 | 7 | 9 => Some(0.75),
+        10 | 11 => Some(1.0),
+        _ => None,
+    }
+}
+
+/// A mixed playlist's transition as Spotify's layers describe it, at progress `p` (0–1): the
+/// decks' settings, and A's echo and reverb sends. `beat` is one beat as a share of the overlap.
+/// Volume (`VolumeStyle`): 1 center cut, 2 crossfade, 3 slow in fast out, 4 fast in slow out, 5
+/// fade in fade out, 6 smooth crossfade, 7 overlap, 8 switcheroo, 9 fade in cut out, 10 cut in fade
+/// out, 11 fade in fast out, 12 fade in 1 bar cut out, 13 overlap 1 bar cut out. EQ (`EqStyle`):
+/// 1 3-band fade, 2 bass fade in, 3 bass crossfade, 4 center bass swap, 7 bass & mid swap, 8 mid
+/// swap, 9 hi swap, 10 end bass swap, 11 start bass swap, 12 quick bass cut, 13 long bass cut, 14
+/// start fade out, 15 bass fade out. Filter (`FilterFxStyle`): 5/6/7 high-pass in/out/both, 9/10/11
+/// low-pass in/out/both, 12 HP in LP out, 13 LP in HP out, 14 HP half out; 1–4 and 8 echo,
+/// reverb, risers. Effects (`FxStyle`): 1–3 reverb (center, cut at end, out at end), 4–11 echoes
+/// and delays (cut or out at the end).
+pub(crate) fn layered(l: crate::catalog::mix::Styles, p: f32, beat: f32) -> (Fx, Fx, f32, f32) {
+    let beat = beat.clamp(0.005, 0.5);
+    let bar = (4.0 * beat).min(0.5);
+    let lin = p.clamp(0.0, 1.0);
+    // Volume: (A, B).
+    let (ga, gb): (f32, f32) = match l.volume {
+        0 | 7 => (1.0, 1.0),
+        1 => (1.0 - ramp(p, 0.5, 0.5), ramp(p, 0.5, 0.5)),
+        2 => (1.0 - lin, lin),
+        3 => ((1.0 - lin).powi(2), lin * lin),
+        4 => (1.0 - lin * lin, 1.0 - (1.0 - lin).powi(2)),
+        5 => (1.0 - ramp(p, 0.5, 1.0), ramp(p, 0.0, 0.5)),
+        6 => (fade_out(smooth(p)), fade_in(smooth(p))),
+        8 => (1.0 - ramp(p, 0.5 - beat, 0.5), ramp(p, 0.5 - beat, 0.5)),
+        9 => (1.0 - ramp(p, 1.0 - beat * 0.25, 1.0), ramp(p, 0.0, 0.5)),
+        10 => (1.0 - lin, 1.0),
+        11 => (1.0 - ramp(p, 0.75, 1.0), lin),
+        12 => (1.0 - ramp(p, 1.0 - bar, 1.0 - bar + 0.01), ramp(p, 0.0, 1.0 - bar)),
+        13 => (1.0 - ramp(p, 1.0 - bar, 1.0 - bar + 0.01), 1.0),
+        _ => (fade_out(p), fade_in(p)),
+    };
+    let mut a = Fx { gain: 1.0, ..Fx::FLAT };
+    let mut b = Fx { gain: 1.0, ..Fx::FLAT };
+    // EQ: the bands handed over (a swap takes one beat).
+    let swap = |at: f32| smooth((p - (at - beat)) / beat);
+    const KILL: f32 = -40.0;
+    match l.eq {
+        1 => {
+            // Highs, then mids, ease over; the bass swaps in the middle.
+            const DIP: f32 = -18.0;
+            for ((aa, bb), (from, to)) in [(&mut a.high_db, &mut b.high_db), (&mut a.mid_db, &mut b.mid_db)].into_iter().zip([(0.08, 0.6), (0.2, 0.95)]) {
+                let q = smooth(ramp(p, from, to));
+                *aa = DIP * q;
+                *bb = DIP * (1.0 - q);
+            }
+            let q = swap(0.5);
+            a.low_db = KILL * q;
+            b.low_db = KILL * (1.0 - q);
+        }
+        2 => b.low_db = KILL * (1.0 - smooth(lin)),
+        3 => {
+            a.low_db = KILL * smooth(lin);
+            b.low_db = KILL * (1.0 - smooth(lin));
+        }
+        4 | 7 | 10 | 11 => {
+            let at = match l.eq {
+                10 => 1.0 - beat,
+                11 => beat * 2.0,
+                _ => 0.5,
+            };
+            let q = swap(at);
+            a.low_db = KILL * q;
+            b.low_db = KILL * (1.0 - q);
+            if l.eq == 7 {
+                a.mid_db = -20.0 * q;
+                b.mid_db = -20.0 * (1.0 - q);
+            }
+        }
+        8 => {
+            let q = swap(0.5);
+            a.mid_db = -20.0 * q;
+            b.mid_db = -20.0 * (1.0 - q);
+        }
+        9 => {
+            let q = swap(0.5);
+            a.high_db = -20.0 * q;
+            b.high_db = -20.0 * (1.0 - q);
+        }
+        12 => {
+            let q = swap(0.25);
+            a.low_db = KILL * q;
+            b.low_db = KILL * (1.0 - q);
+        }
+        13 => {
+            a.low_db = KILL * swap(0.2);
+            b.low_db = KILL * (1.0 - swap(0.8));
+        }
+        14 => a.low_db = KILL * smooth(ramp(p, 0.0, 0.5)),
+        15 => a.low_db = KILL * smooth(lin),
+        _ => {}
+    }
+    // Filters: high-pass rising from 20 Hz, low-pass falling from 20 kHz (and the reverse, in).
+    let hp_out = |q: f32| 20.0 * 100f32.powf(smooth(q));
+    let lp_out = |q: f32| if q <= 0.0 { 0.0 } else { 20_000.0 / 60f32.powf(smooth(q)) };
+    // As Spotify draws them: B opens over the first half, A closes over the second.
+    let (closing, out) = (1.0 - ramp(p, 0.0, 0.5), ramp(p, 0.5, 1.0));
+    let (mut echo, mut verb) = (0.0, 0.0);
+    match l.filter {
+        5 => b.hp = hp_out(closing),
+        6 => a.hp = hp_out(out),
+        7 => {
+            a.hp = hp_out(out);
+            b.hp = hp_out(closing);
+        }
+        9 => b.lp = lp_out(closing),
+        10 => a.lp = lp_out(out),
+        11 => {
+            a.lp = lp_out(out);
+            b.lp = lp_out(closing);
+        }
+        12 => {
+            b.hp = hp_out(closing);
+            a.lp = lp_out(out);
+        }
+        13 => {
+            b.lp = lp_out(closing);
+            a.hp = hp_out(out);
+        }
+        14 => a.hp = 20.0 * 75f32.powf(smooth(ramp(p, 0.5, 1.0))),
+        1 | 8 => echo = ramp(p, 0.75, 1.0),
+        2 => verb = 0.8 * smooth(lin),
+        3 | 4 => {
+            a.hp = hp_out(lin * 0.8);
+            verb = if l.filter == 4 { 0.7 * smooth(lin) } else { 0.0 };
+        }
+        _ => {}
+    }
+    // Effects on A.
+    match l.fx {
+        1 => verb = verb.max(0.8 * smooth(ramp(p, 0.0, 0.5))),
+        2 => verb = verb.max(if p < 1.0 - beat * 0.25 { 0.8 * smooth(ramp(p, 0.5, 1.0)) } else { 0.0 }),
+        3 => verb = verb.max(0.9 * smooth(ramp(p, 0.5, 1.0))),
+        4 | 6 | 8 | 10 => echo = echo.max(if p < 1.0 - beat * 0.25 { ramp(p, 0.5, 1.0) } else { 0.0 }),
+        5 | 7 | 9 | 11 => echo = echo.max(ramp(p, 0.5, 1.0)),
+        _ => {}
+    }
+    a.gain = ga.clamp(0.0, 1.0);
+    b.gain = gb.clamp(0.0, 1.0);
+    (a, b, echo, verb)
 }
 
 impl Engine {
@@ -385,9 +569,12 @@ impl Engine {
             self.sb = Stretch::new(armed.key_lock);
             self.b_started = false;
             self.hold_ms = 0.0;
-            self.echo.set_delay_ms(armed.t.beat_ms * 0.5);
+            let echo_beats = armed.t.layers.and_then(|l| layer_echo_beats(l.fx)).unwrap_or(0.5);
+            self.echo.set_delay_ms(armed.t.beat_ms * echo_beats);
             self.loop_buf.clear();
             self.loop_pos = 0;
+            self.loop_len = 0;
+            self.loop_off = 0;
             self.vinyl_x = None;
             self.reverb_send = 0.0;
             self.echo_send = 0.0;
@@ -630,7 +817,14 @@ impl Engine {
                     self.end_mix();
                     break;
                 }
-                let (fa, fb, send) = automation(t.style, p, beat, t.swap_at);
+                let (fa, fb, send) = match t.layers {
+                    Some(l) => {
+                        let (fa, fb, echo, verb) = layered(l, p, beat);
+                        self.reverb_send = verb;
+                        (fa, fb, echo)
+                    }
+                    None => automation(t.style, p, beat, t.swap_at),
+                };
                 self.a.set(fa);
                 self.b.set(fb);
                 self.echo_send = send;
@@ -667,19 +861,38 @@ impl Engine {
             if (riser || t.fx == OutFx::Loop) && self.phase == Phase::Armed && a_src >= fx_from && loop_beat > 64 {
                 let q = ((a_src - fx_from) / t.fx_ms.max(1.0)).clamp(0.0, 1.0) as f32;
                 let cap = if riser { ((t.fx_ms / 4.0 / t.a_speed.max(0.1)) * FRAMES_PER_MS) as usize } else { loop_beat };
+                // An eighth more is kept, to find the slice's first hit in.
+                let extra = cap / 8;
                 let steps: &[(f32, usize)] = if riser { &[(0.5, 1), (0.75, 2), (0.875, 4), (0.9375, 8)] } else { &[(0.5, 1), (0.75, 2)] };
-                let len = cap / steps.iter().find(|(until, _)| q < *until).map_or(if riser { 16 } else { 4 }, |s| s.1);
+                let len = (cap / steps.iter().find(|(until, _)| q < *until).map_or(if riser { 16 } else { 4 }, |s| s.1)).max(1);
+                if len != self.loop_len {
+                    self.loop_len = len;
+                    self.loop_pos = 0;
+                }
                 let rate = if riser { 2f32.powf(5.0 * smooth((q - 0.5) / 0.5) / 12.0) } else { 1.0 };
+                // Each repeat eases in and out over 3 ms: the jump back to the slice start clicked
+                // ("the looping sounds glitchy").
+                let w = (3.0 * FRAMES_PER_MS).min(len as f64 / 8.0).max(1.0) as f32;
                 for f in abuf.chunks_exact_mut(2) {
-                    if self.loop_buf.len() < cap * 2 {
+                    if self.loop_buf.len() < (cap + extra) * 2 {
                         self.loop_buf.extend_from_slice(f);
+                        if self.loop_buf.len() == (cap + extra) * 2 {
+                            // Captured: the hit is the steepest rise in level near the start; the
+                            // repeats run from there, already `extra` frames into their first one.
+                            self.loop_off = first_hit(&self.loop_buf, extra);
+                            self.loop_len = len;
+                            self.loop_pos = extra;
+                        }
                         continue;
                     }
-                    let x = (self.loop_pos % len.max(1)) as f32 * rate;
-                    let (i, fr) = (x as usize, x.fract());
-                    let j = (i + 1).min(cap - 1);
+                    let p = self.loop_pos % len;
+                    let env = (p as f32 / w).min((len - p) as f32 / w).min(1.0);
+                    let x = self.loop_off as f32 + p as f32 * rate;
+                    let last = cap + extra - 1;
+                    let (i, fr) = ((x as usize).min(last), x.fract());
+                    let j = (i + 1).min(last);
                     for c in 0..2 {
-                        f[c] = self.loop_buf[i * 2 + c] * (1.0 - fr) + self.loop_buf[j * 2 + c] * fr;
+                        f[c] = (self.loop_buf[i * 2 + c] * (1.0 - fr) + self.loop_buf[j * 2 + c] * fr) * env;
                     }
                     self.loop_pos += 1;
                 }
@@ -1015,6 +1228,18 @@ impl Mixer {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_loop_starts_on_its_first_hit() {
+        let w = FRAMES_PER_MS as usize;
+        // 20 ms of quiet, then the hit.
+        let mut buf = vec![0.001f32; 400 * w];
+        buf[40 * w..60 * w].iter_mut().for_each(|v| *v = 0.8);
+        let at = first_hit(&buf, 50 * w);
+        assert!(at.abs_diff(20 * w) <= w, "{at}");
+        // A slice that starts on the hit stays as it is.
+        assert_eq!(first_hit(&vec![0.8f32; 400 * w], 50 * w), 0);
+    }
+
     struct Tone {
         track: Arc<str>,
         pos_frames: u64,
@@ -1060,6 +1285,8 @@ mod tests {
             fx: OutFx::None,
             fx_ms: 0.0,
             swap_at: 0.5,
+            why: String::new(),
+            layers: None,
         }
     }
 
@@ -1247,6 +1474,11 @@ mod tests {
             assert!(a.gain < 0.01, "{style:?}");
             assert!(b.gain > 0.99 && b.low_db.abs() < 0.01, "{style:?}");
         }
+        // The pickup swap: the next song whole on the one, the playing song already leaving.
+        let (a, b, _) = automation(Style::BassSwap, 0.2, 0.2, 0.2);
+        assert!(b.gain > 0.99 && b.low_db > -0.5 && a.low_db < -39.0);
+        let (a, _, _) = automation(Style::BassSwap, 0.6, 0.2, 0.2);
+        assert!(a.gain < 0.75 && a.mid_db < -6.0, "{} {}", a.gain, a.mid_db);
         // The swap on the last downbeat: the playing song's bass and fader stay up until its last beat.
         let beat = 1.0 / 32.0;
         for i in 0..=320 {

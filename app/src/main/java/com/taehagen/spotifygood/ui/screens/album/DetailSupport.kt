@@ -18,6 +18,7 @@ import com.taehagen.spotifygood.nativebridge.NativeErrorCode
 import com.taehagen.spotifygood.nativebridge.NativeException
 import com.taehagen.spotifygood.playback.EngineReach
 import com.taehagen.spotifygood.playback.PlayRequest
+import com.taehagen.spotifygood.model.PlaybackSource
 import com.taehagen.spotifygood.playback.ShuffleMode
 import com.taehagen.spotifygood.ui.components.BackgroundMessages
 import com.taehagen.spotifygood.ui.components.SessionMessenger
@@ -103,6 +104,17 @@ internal fun PlaybackSnapshot.toPlaybackInfo(): PlaybackInfo = PlaybackInfo(
     shuffle = shuffle,
     smartShuffle = smartShuffle,
 )
+
+/**
+ * The engine names no catalog context (a playlist started as a track list, e.g. its downloads
+ * from Android Auto, shows "spotify:web-api"): the context this phone asked for is what plays.
+ * Never for a remote device, whose plays this phone did not start.
+ */
+internal fun PlaybackInfo.withRequestedContext(snapshot: PlaybackSnapshot, requested: String?): PlaybackInfo {
+    if (requested == null || snapshot.source == PlaybackSource.REMOTE) return this
+    val named = contextUri?.takeIf { it.isNotBlank() && !it.startsWith("spotify:web-api") }
+    return if (named == null) copy(contextUri = requested) else this
+}
 
 /** Header download toggle state of a collection (album/playlist/show). */
 @Immutable
@@ -224,8 +236,8 @@ internal abstract class DetailViewModel(
     protected val retryTrigger = MutableStateFlow(0)
 
     protected val playbackInfo: Flow<PlaybackInfo> =
-        combine(graph.playback.snapshot, graph.player.queuedShuffleMode) { snapshot, queued ->
-            val info = snapshot.toPlaybackInfo()
+        combine(graph.playback.snapshot, graph.player.queuedShuffleMode, graph.player.requestedContext) { snapshot, queued, requested ->
+            val info = snapshot.toPlaybackInfo().withRequestedContext(snapshot, requested)
             if (queued != null) info.copy(
                 shuffle = queued != ShuffleMode.OFF,
                 smartShuffle = queued == ShuffleMode.SMART,

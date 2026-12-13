@@ -191,6 +191,8 @@ private data class MessageHistoryPage(
     val messages: List<HistoryMessage> = emptyList(),
     val nextPageToken: String? = null,
     val previousPageToken: String? = null,
+    /** The Spotify chats shown as this one: chats with the same members are merged. */
+    val mergedHierarchyIds: List<String> = emptyList(),
 )
 
 @Serializable
@@ -209,6 +211,8 @@ private fun jamLinkFromMessage(text: String?, shareUri: String?): String? =
 @Serializable
 private data class HistoryMessage(
     val id: String = "",
+    /** The Spotify chat this message is in; a merged chat has several. */
+    val hierarchyId: String = "",
     val kind: String = "",
     val senderUsername: String? = null,
     val senderName: String? = null,
@@ -813,8 +817,12 @@ fun MessageConversationScreen(hierarchyId: String, title: String, contentPadding
         if (selfUsernameForDeletes.isNullOrBlank()) null
         else "hidden/$selfUsernameForDeletes/$hierarchyId"
     }
-    var locallyHidden by remember(hiddenKey) {
-        mutableStateOf(hiddenKey?.let { hiddenPrefs.getStringSet(it, emptySet())?.toSet() }.orEmpty())
+    // A merged chat may have been opened as another of its Spotify chats before: hide what was hidden there too.
+    val mergedIds = page?.mergedHierarchyIds.orEmpty()
+    var locallyHidden by remember(hiddenKey, mergedIds) {
+        mutableStateOf(if (hiddenKey == null) emptySet() else (mergedIds + hierarchyId).distinct().flatMap {
+            hiddenPrefs.getStringSet("hidden/$selfUsernameForDeletes/$it", emptySet()).orEmpty()
+        }.toSet())
     }
     val visibleMessages = remember(messages, locallyHidden) {
         groupedChatHistory(messages).filterNot {
@@ -827,7 +835,8 @@ fun MessageConversationScreen(hierarchyId: String, title: String, contentPadding
     val pendingInvite = (page?.pendingMemberCount ?: 0) > 0 &&
         (page?.activeOtherMemberCount ?: 0) == 0
     val messagesSentWhilePending = if (pendingInvite)
-        messages.count { it.kind == "contribution" && it.isMine && it.systemEventType == null } else 0
+        messages.count { it.kind == "contribution" && it.isMine && it.systemEventType == null &&
+            (it.hierarchyId.isBlank() || it.hierarchyId == hierarchyId) } else 0
     val pendingSendLimitReached = pendingInvite && messagesSentWhilePending >= 2
     val activitiesByParent = remember(messages, locallyHidden) {
         activitiesUnderMessage(messages).filterKeys { it !in locallyHidden }
@@ -1031,7 +1040,7 @@ fun MessageConversationScreen(hierarchyId: String, title: String, contentPadding
                     try {
                         val receipt = graph.rpc.call<SendTextResult>(
                             "catalog.setMessageReaction", buildJsonObject {
-                                put("hierarchyId", hierarchyId)
+                                put("hierarchyId", target.hierarchyId.ifBlank { hierarchyId })
                                 put("nodePathId", target.id)
                                 put("emoji", emoji)
                                 current?.let { put("removeActivityId", it.id) }
@@ -2071,7 +2080,7 @@ fun MessageConversationScreen(hierarchyId: String, title: String, contentPadding
                             try {
                                 val response = graph.rpc.call<DeleteMessageResult>(
                                     "catalog.deleteChatMessage", buildJsonObject {
-                                        put("hierarchyId", hierarchyId)
+                                        put("hierarchyId", selected.hierarchyId.ifBlank { hierarchyId })
                                         put("nodePathId", selected.id)
                                         put("deleteForAll", forAll)
                                     })
@@ -2324,7 +2333,8 @@ fun MessageConversationScreen(hierarchyId: String, title: String, contentPadding
         AlertDialog(
             onDismissRequest = { if (!deletingChat) showDeleteChatConfirmation = false },
             title = { Text("Delete this chat?") },
-            text = { Text("This requests removal of the conversation from your account. It will not delete messages for other members.") },
+            text = { Text((if (mergedIds.size > 1) "This combines ${mergedIds.size} Spotify chats with the same people. All of them will be removed from your account. "
+                else "This requests removal of the conversation from your account. ") + "It will not delete messages for other members.") },
             confirmButton = {
                 TextButton(enabled = !deletingChat, onClick = {
                     if (!deletingChat) {

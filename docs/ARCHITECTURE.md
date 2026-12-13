@@ -909,6 +909,83 @@ User         {"username","displayName","images","product","country","explicitFil
   the app sat paused left Stop and mixing dead); the loop's decks, mixer and analysis are handed
   back by `Run`'s drop however it ends, decks are dropped off the loop, and the loop's calls to the
   player time out after 8 s. Start gives up on a pool lookup after 20 s.
+* Patch 19: **what 84 rated transitions showed.** Bass swaps on the blend's last bar (the
+  playing song dropped dead, "old fades 0:00") rated worst (9 bad of 23 against 8 of 29 with a
+  fade): the swap now leaves a quarter of the blend (4 bars at least) for the fade. Overlapping or
+  cut lyrics were the most common complaint (12): any bar with both leads over 0.4 rules a blend
+  out, overlap weighs 0.9, and with no Spotify vocal activity (offline) the analysis' own leads
+  guard cuts; vocal activity is kept per song (`<id>.vocals.json`) and fetched with background
+  analysis. Rhythm (7): `Analysis::pulse_at` reads the hat and kick hits a bar from the phrase's
+  16 steps; a different subdivision keeps blends to 8 bars and costs blends, cuts and the pick.
+  Wrong vibe (11): drums against none (punch) joins the pick, and a song unlike the playing one in
+  feel, instruments or drums is held back. Loop rolls ease each repeat in and out over 3 ms.
+  `lead_at` past the last bar is silence. App: picks list chosen ones first and offers the
+  playing playlist; ending a set clears its picks; songs show their Canvas by default, and
+  "Switch to video" is kept across launches (episodes keep their own switch).
+* Patch 20: **songs inside lists, and the event.** In the pickers a list's row opens its songs
+  (`listSongs`): Select all is a tri-state box (a dash while only some are picked), songs picked
+  one by one are `DjPick`s with `from` set, and picking every song folds them back into the list;
+  a list's own box still takes it whole. Downloaded songs a chosen list already includes are
+  grayed out. `Prefs::event` (any / club / party / casual / background) adds `event_fit` to the
+  pick (energy, punch, harshness, four-on-the-floor kick, how much is sung) and holds back songs
+  that don't suit it; `dj.vibes` counts, among analyzed songs of the pool (or what Start would mix),
+  how many suit each event, shown on the event chips.
+* Patch 21: **transition review (developer tool)** — `dj/review.rs` and `ReviewPanel.kt`, removable
+  as a pair (`mod.rs` calls `review::record` when a mix is armed, `missed`, `mixed` at the
+  handoff and `skip_to`; the screen shows `ReviewCard` and `ReviewSection`). Each mix is kept in
+  `review.json` with both songs' analysis around the mix point (energy, vibe, texture, pulse,
+  lead and bass per bar, phrase, beat grid, whether Spotify vocals were known), the transition,
+  reasons and settings; the app rates it (Amazing … Bad), tags what was wrong and adds a note, and
+  shares the whole log as JSON. "Skip to the mixes" seeks each song to 30 s before its mix's
+  lead-in once it has played 30 s after the last one. Fixes: blends only between songs on a
+  steady beat grid (drifting beats got cuts); a big energy step between songs costs the pick; the
+  stretched window reaches 80 % and is taken only for a good or clearly better mix; cuts late in
+  a winding-down outro cost; loop rolls keep an eighth more and start each repeat on the slice's
+  first hit (`first_hit`), not the empty space before it.
+* Patch 22: the review lists mixes to rate apart from rated ones (`pending` / `reviewed`); a mix
+  can be deleted (not heard) or played again (`dj.review.replay`: its first song loads 15 s before
+  the lead-in and the kept plan, read back as a `Transition`, is taken up as `State::replay` once
+  it plays; it isn't captured twice). The form clears on save. Vibe DJ plans while paused too.
+* Patch 23: **38 rated mixes: 37 were cuts.** Patch 21 allowed blends only between two songs on
+  a fitted beat grid, and most songs' beats are tracked (`Beats::List`), so nearly every mix was a
+  cut ("awkward cut" 15 times). Blends now need the beats steady where they play
+  (`Analysis::steady_over`: within 20 ms of a straight line), and both songs' tempos are taken
+  there (`local_bpm`), so a long blend doesn't drift; blends get +0.1 over cuts. Cuts: on the
+  playing song's drop into the next one's (+0.25) rather than mid-build, and a bare cut between
+  grooves that don't line up costs 0.12. Events (`Event`, eleven now) are fitted mostly by tempo,
+  then four-on-the-floor, punch, harshness, busyness and how much is sung, and weigh more in the
+  pick. Review: a mix is listed to rate once it's over (`done`), a mix played again isn't captured
+  twice (and nothing else is until it comes round, 15 s at most), and the log carries `timbre`.
+  App: covered downloaded songs are hidden in the picker, the analysis size reads in KB/MB/GB, and
+  the options sit in collapsible cards.
+* Patch 24: **measured, not guessed.** Across the two rated rounds (83 mixes), "energy jump" went
+  with the tempo gap (+0.31) and effects (+0.24), not the measured energy change; "awkward cut"
+  with cutting at all (+0.25), the playing song singing (+0.30) and short blends; within round 2
+  "wrong vibe" / "energy jump" with the log-band timbre distance (+0.26 / +0.35); the drum and
+  mix feel measures told little. So:
+  * **Sound fingerprint** (`Analysis::sound`, 31 values: mean and spread of 12 MFCCs over 24 mel
+    bands, contrast of 7 octave bands), no version bump: `store::needs_analysis` redoes songs
+    without it in the background, unanalyzed songs first (`dj.cacheInfo` → `withSound`).
+  * **Song choice** (`planner::sound_distance`/`sound_sim`): log band shares plus the fingerprint,
+    each dimension in units of its spread across the pool (`learn_sound`, from each search); 0.4 of
+    the score, and the vibe floor is `sound.min(drums + 0.2)`. The feel/instrument reasons that the
+    ratings didn't bear out are gone ("same sound" / "similar sound" instead).
+  * **Decision tree** in `plan_with`, per mix point, as a DJ picks: switch (tempos too far, or
+    `sound_sim` < 0.3: an effect on purpose), drop swap (drifting beats, both singing, no intro),
+    filter blend (keys rub or sounds differ a little), else long blend; candidates of the called
+    family get ~+0.12–0.15, others lose as much; long blends lean to 16–32 bars. Risers only
+    between four-on-the-floor songs into the next drop; loops only for alike dance songs; reverb,
+    echo and brakes for switches. The branch is `Transition::why`, also in the pick's reasons.
+  * Cuts are equal-power over 60 ms, the next song up in a third of it (the linear 30 ms swap
+    dipped: "click").
+  * **Measurement loop:** each review entry has `planner` ("v2"), `soundSim` and `alternatives`
+    (the best 8 of the search, `planner::LAST_SEARCH`); the export (v2) adds every song's full
+    analysis and sung lines. `replays_a_review_log` (ignored test, `VDJ_REVIEW=…`) re-plans the
+    logged pairs with today's planner; `tools/vdj_fit.py` prints each round's numbers, by
+    transition and branch, each feature's correlation with the rating and the issues, ridge
+    weights, and with `--replay` what would change for the bad mixes. The review panel shows a
+    line per planner round (good+ %, bad %, top issues). New tags: should have blended, blend too
+    short, effect didn't fit.
 * Downloaded collections with nothing in progress show `Available(done, missing)`; failed members
   are queued again at each daily sync (`retryFailedMembers`). Offline, a downloaded playlist,
   album or Liked Songs gives Vibe DJ its own songs; going offline or online rebuilds the pool.

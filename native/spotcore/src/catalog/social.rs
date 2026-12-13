@@ -321,6 +321,193 @@ pub(super) async fn set_listening_global(args: Value) -> AppResult<Value> {
     to_value(&serde_json::json!({ "enabled": enabled }))
 }
 
+/// The account's settings that Spotify's own settings page keeps as account attributes:
+/// `(attribute, inverted)`, inverted where the switch shown is the opposite of the attribute.
+const ACCOUNT_SWITCHES: &[(&str, bool)] = &[
+    // "Include kids and family music in taste profile" is stored as "exclude".
+    ("kids-family-exclude-enabled", true),
+    ("campfire-show-suggestions", false),
+    ("campfire-include-in-suggestions", false),
+    ("campfire-played-receipts", false),
+    ("campfire-saved-receipts", false),
+    ("music-video-disabled", true),
+    ("canvas-disabled", true),
+    ("other-video-disabled", true),
+    ("filter-explicit-content", false),
+    ("autoplay", false),
+    ("view-listening-activity", false),
+    ("share-listening-activity", false),
+];
+
+/// The Android app version the attributes are asked for as: older ones don't know all of them.
+const ANDROID_VERSION: &str = "9.2.8.2987";
+
+/// Switches Spotify leaves out of its answer while they have their default, which is on (the kids
+/// one whenever it is on, the others until they are first changed).
+const ON_WHEN_MISSING: &[&str] = &[
+    "kids-family-exclude-enabled",
+    "campfire-show-suggestions",
+    "campfire-include-in-suggestions",
+    "campfire-played-receipts",
+    "campfire-saved-receipts",
+    "music-video-disabled",
+    "canvas-disabled",
+    "other-video-disabled",
+    "view-listening-activity",
+];
+
+/// `catalog.accountSwitches {}` -> `{attribute: on}`, the way the switch is shown, as the account
+/// has them now.
+///
+/// Spotify's app reads them from the user customization service, which answers by the platform and
+/// version of the client token: the session's own attributes (a desktop client's) lack the mobile
+/// ones.
+pub(super) async fn account_switches(_args: Value) -> AppResult<Value> {
+    let session = engine::session()?;
+    let token = session.login5().auth_token().await?;
+    let client_token = session.spclient().android_client_token(ANDROID_VERSION).await?;
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("https://spclient.wg.spotify.com/user-customization-service/v1/customize")
+        .header(CONTENT_TYPE, "application/protobuf")
+        .header(ACCEPT, "application/protobuf")
+        .header(AUTHORIZATION, format!("{} {}", token.token_type, token.access_token))
+        .header("client-token", client_token)
+        .body(Bytes::from(account_attributes_request()))
+        .map_err(|e| AppError::unavailable(format!("Invalid account settings request: {e}")))?;
+    let raw = http::send(Some(&session), request, http::TIMEOUT).await?;
+    let attributes = account_attributes(&raw)?;
+    // The session's explicit filter follows a change made in Spotify (it got its copy at login).
+    const EXPLICIT: &str = "filter-explicit-content";
+    if let Some(value) = attributes.get(EXPLICIT).filter(|v| matches!(v.as_str(), "0" | "1")) {
+        if session.get_user_attribute(EXPLICIT).as_ref() != Some(value) {
+            session.set_user_attribute(EXPLICIT, value);
+        }
+    }
+    Ok(Value::Object(shown_switches(&attributes)))
+}
+
+/// A `UcsRequest` for the account attributes: caller info (1: app, version, reason) and the empty
+/// attributes request (3).
+fn account_attributes_request() -> Vec<u8> {
+    let mut caller = Vec::new();
+    proto_len_delimited(&mut caller, 1, b"com.spotify.music");
+    proto_len_delimited(&mut caller, 2, ANDROID_VERSION.as_bytes());
+    proto_len_delimited(&mut caller, 3, b"BLOCKING");
+    let mut body = Vec::new();
+    proto_len_delimited(&mut body, 1, &caller);
+    proto_len_delimited(&mut body, 3, &[]);
+    body
+}
+
+/// The attributes of a `UcsResponseWrapper`: success (1) > account attributes (3) > map entries
+/// (1: name 1, value 2, which is a bool 2, a long 3 or a string 4).
+fn account_attributes(raw: &[u8]) -> AppResult<std::collections::HashMap<String, String>> {
+    fn part<'a>(buf: &'a [u8], wanted: u32) -> AppResult<Option<&'a [u8]>> {
+        Ok(proto_fields(buf)?.into_iter().find(|f| f.0 == wanted).map(|f| f.2))
+    }
+    let attributes = match part(raw, 1)? {
+        Some(success) => part(success, 3)?,
+        None => None,
+    }
+    .ok_or_else(|| AppError::unavailable("Spotify returned no account settings"))?;
+    let mut out = std::collections::HashMap::new();
+    for (field, _, entry) in proto_fields(attributes)? {
+        if field != 1 {
+            continue;
+        }
+        let (Some(name), Some(value)) = (part(entry, 1)?, part(entry, 2)?) else { continue };
+        let Some((field, number, text)) = proto_fields(value)?.into_iter().next() else { continue };
+        let value = if field == 4 { String::from_utf8_lossy(text).into_owned() } else { number.to_string() };
+        out.insert(String::from_utf8_lossy(name).into_owned(), value);
+    }
+    Ok(out)
+}
+
+fn shown_switches(attributes: &std::collections::HashMap<String, String>) -> serde_json::Map<String, Value> {
+    // Only an answer for the mobile app leaves a switch out because of its default.
+    let mobile = attributes.keys().any(|k| k.starts_with("campfire"));
+    ACCOUNT_SWITCHES
+        .iter()
+        .filter_map(|(key, inverted)| {
+            let on = match attributes.get(*key).map(String::as_str) {
+                Some("1" | "true") => !*inverted,
+                Some("0" | "false") => *inverted,
+                None if mobile && ON_WHEN_MISSING.contains(key) => true,
+                _ => return None,
+            };
+            Some(((*key).to_string(), Value::Bool(on)))
+        })
+        .collect()
+}
+
+/// `catalog.setAccountSwitch {key, on}` (the same write as [`set_listening_global`]).
+pub(super) async fn set_account_switch(args: Value) -> AppResult<Value> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        key: String,
+        on: bool,
+    }
+    let a: Args = serde_json::from_value(args).map_err(|e| AppError::invalid(format!("set_account_switch: {e}")))?;
+    let (key, inverted) = ACCOUNT_SWITCHES.iter().find(|s| s.0 == a.key).ok_or_else(|| AppError::invalid("Unknown setting"))?;
+    let value = if a.on != *inverted { "1" } else { "0" };
+    audience_webgate_request(Method::PUT, "/clientsettings/api/v1/", client_setting(key, value)).await?;
+    session_set_attribute(key, value);
+    to_value(&a.on)
+}
+
+const NOTIFICATIONS: &str = "/notifs-preferences/v8/preferences";
+
+/// The headers Spotify's notification settings page sends with each request.
+const NOTIFICATION_HEADERS: &[(&str, &str)] = &[("source", "settings"), ("page-uri", "spotify:internal:preferences:notifications")];
+
+/// A JSON request to Spotify's client API, signed in as the session.
+async fn json_request(method: Method, path: &str, body: Vec<u8>, headers: &[(&'static str, &'static str)]) -> AppResult<Bytes> {
+    let session = engine::session()?;
+    let token = session.login5().auth_token().await?;
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("https://spclient.wg.spotify.com{path}"))
+        .header(AUTHORIZATION, format!("{} {}", token.token_type, token.access_token))
+        .header(ACCEPT, http::JSON)
+        .header(CONTENT_TYPE, http::JSON);
+    for (k, v) in headers {
+        request = request.header(*k, *v);
+    }
+    let mut request = request.body(Bytes::from(body)).map_err(|e| AppError::unavailable(format!("Invalid request: {e}")))?;
+    if let Ok(client_token) = session.spclient().client_token().await {
+        if let Ok(value) = HeaderValue::from_str(&client_token) {
+            request.headers_mut().insert(HeaderName::from_static("client-token"), value);
+        }
+    }
+    Ok(http::send(Some(&session), request, http::TIMEOUT).await?)
+}
+
+/// `catalog.notifications {locale}`: the account's notification preferences, as Spotify groups
+/// them (`{type, key, name, description, items: [{key, name, description, channels: {push, email}}]}`).
+pub(super) async fn notifications(args: Value) -> AppResult<Value> {
+    let locale: String = args["locale"].as_str().unwrap_or("en").chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).collect();
+    let raw = json_request(Method::GET, &format!("{NOTIFICATIONS}?locale={locale}&flatten_social_notification_preferences=false"), Vec::new(), NOTIFICATION_HEADERS).await?;
+    serde_json::from_slice(&raw).map_err(|e| AppError::unavailable(format!("Notification settings: {e}")))
+}
+
+/// `catalog.setNotification {key, channel: "push" | "email", on}`.
+pub(super) async fn set_notification(args: Value) -> AppResult<Value> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        key: String,
+        channel: String,
+        on: bool,
+    }
+    let a: Args = serde_json::from_value(args).map_err(|e| AppError::invalid(format!("set_notification: {e}")))?;
+    if !matches!(a.channel.as_str(), "push" | "email") {
+        return Err(AppError::invalid("Unknown notification channel"));
+    }
+    let body = serde_json::json!([{ "optOutType": a.key, "channel": a.channel, "value": a.on }]);
+    json_request(Method::PUT, NOTIFICATIONS, body.to_string().into_bytes(), NOTIFICATION_HEADERS).await?;
+    to_value(&a.on)
+}
+
 /// A ClientSetting protobuf for the clientsettings service: field 1 is the key, field 2 is a
 /// message whose field 4 is the value (`publish-activity` -> "0"/"1").
 fn client_setting(key: &str, value: &str) -> Vec<u8> {
@@ -491,6 +678,44 @@ mod audience_tests {
         assert_eq!(f[1].0, 2);
         assert_eq!(f[1].1, 1);
     }
+
+    #[test]
+    fn reads_the_account_switches_of_a_customization_answer() {
+        fn msg(field: u64, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            proto_len_delimited(&mut out, field, payload);
+            out
+        }
+        let entry = |name: &str, value: Vec<u8>| msg(1, &[msg(1, name.as_bytes()), msg(2, &value)].concat());
+        let attributes = [
+            entry("campfire-saved-receipts", vec![2 << 3, 0]),
+            entry("campfire-played-receipts", vec![2 << 3, 1]),
+            entry("canvas-disabled", msg(4, b"1")),
+            entry("autoplay", vec![3 << 3, 1]),
+            entry("music-video-disabled", msg(4, b"")),
+            entry("country", msg(4, b"SE")),
+        ]
+        .concat();
+        let shown = shown_switches(&account_attributes(&msg(1, &msg(3, &attributes))).unwrap());
+        assert_eq!(
+            Value::Object(shown),
+            serde_json::json!({
+                "campfire-saved-receipts": false,
+                "campfire-played-receipts": true,
+                "canvas-disabled": false,
+                "autoplay": true,
+                // Left out of the answer: on, their default. The explicit filter has none.
+                "kids-family-exclude-enabled": true,
+                "campfire-show-suggestions": true,
+                "campfire-include-in-suggestions": true,
+                "other-video-disabled": true,
+                "view-listening-activity": true,
+            })
+        );
+        let desktop = account_attributes(&msg(1, &msg(3, &entry("autoplay", msg(4, b"0"))))).unwrap();
+        assert_eq!(Value::Object(shown_switches(&desktop)), serde_json::json!({ "autoplay": false }));
+        assert!(account_attributes(&msg(2, b"")).is_err(), "an error answer has no settings");
+    }
 }
 
 /// The signed-in username for socialgraph paths.
@@ -507,8 +732,10 @@ pub(super) async fn blocked_users(_args: Value) -> AppResult<Value> {
     let mut users: Vec<String> = Vec::new();
     let mut token = String::new();
     for _ in 0..10 {
-        let path = format!("/socialgraph/v4/{me}/is-blocking?limit=50&pageToken={}", encode_component(&token));
-        let raw = http::spc_get(&session, &path, Some(http::PROTOBUF)).await
+        // The first page is asked for without a token: an empty one is answered with HTTP 500.
+        let page = if token.is_empty() { String::new() } else { format!("pageToken={}&", encode_component(&token)) };
+        let path = format!("/socialgraph/v4/{me}/is-blocking?{page}limit=50");
+        let raw = http::spc_get_plain(&session, &path, Some(http::PROTOBUF)).await
             .map_err(|e| AppError::unavailable(format!("Unable to load blocked users: {}", e.status.map_or("network error".into(), |s| format!("HTTP {s}")))))?;
         token.clear();
         for (field, _, data) in proto_fields(&raw)? {

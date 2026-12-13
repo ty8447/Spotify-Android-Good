@@ -71,8 +71,16 @@ data class VideoSource(val manifestUrl: String = "", val licenseUrl: String = ""
  * play and pause), so the sound, Spotify Connect, Bluetooth and Android Auto stay as they are.
  */
 object NowPlayingVideo {
-    /** "Switch to audio" turns the video off (for every song until switched back). */
-    val enabled = MutableStateFlow(true)
+    /**
+     * Songs: "Switch to video" plays a song's music video instead of its Canvas, for every song
+     * with one until switched back; kept across launches (Canvas first, by default).
+     */
+    val enabled = MutableStateFlow(false)
+    /** Video podcasts' own switch (their video first, by default). */
+    val episodes = MutableStateFlow(true)
+
+    /** The switch for [uri] (songs and episodes each keep their own). */
+    fun switchFor(uri: String?) = if (uri?.startsWith("spotify:episode:") == true) episodes to "episodeVideo" else enabled to "videoOn"
     /** What's playing has a video (also while switched to audio). */
     val available = MutableStateFlow(false)
     val player = MutableStateFlow<ExoPlayer?>(null)
@@ -123,6 +131,8 @@ object NowPlayingVideo {
         otherVideos.value = p.getBoolean("otherVideos", true)
         canvas.value = p.getBoolean("canvas", true)
         audioOnlyStream.value = p.getBoolean("audioOnlyStream", false)
+        enabled.value = p.getBoolean("videoOn", false)
+        episodes.value = p.getBoolean("episodeVideo", true)
     }
 
     /** Whether [uri]'s video may play now (Settings' video switches; [metered]: off Wi-Fi). */
@@ -196,7 +206,7 @@ object NowPlayingVideo {
         val local = graph.playback.snapshot.map { s -> s.track?.uri?.takeIf { s.source != PlaybackSource.REMOTE } }.distinctUntilChanged()
         val metered = graph.engine.network.map { it.metered }.distinctUntilChanged()
         val gates = combine(musicVideos, otherVideos, audioOnlyStream, metered) { _, _, _, m -> m }
-        combine(local, enabled, gates) { uri, on, m -> Triple(uri, on, m) }.collectLatest { (uri, on, m) ->
+        combine(local, enabled, episodes, gates) { uri, song, episode, m -> Triple(uri, if (uri?.startsWith("spotify:episode:") == true) episode else song, m) }.collectLatest { (uri, on, m) ->
             available.value = false
             if (uri == null || !allowed(uri, m)) return@collectLatest
             val s = source(graph, uri) ?: return@collectLatest
@@ -312,13 +322,16 @@ fun videoShowing(): Boolean = NowPlayingVideo.player.collectAsState().value != n
 @Composable
 fun VideoModeRow(modifier: Modifier = Modifier) {
     val available by NowPlayingVideo.available.collectAsState()
-    val on by NowPlayingVideo.enabled.collectAsState()
+    val graph = rememberAppGraph()
+    val uri by androidx.compose.runtime.remember { graph.playback.snapshot.map { it.track?.uri }.distinctUntilChanged() }.collectAsState(null)
+    val (flow, key) = NowPlayingVideo.switchFor(uri)
+    val on by flow.collectAsState()
     val fullscreen by NowPlayingVideo.fullscreen.collectAsState()
     val subs by NowPlayingVideo.subtitles.collectAsState()
     if (!available) return
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         AssistChip(
-            onClick = { NowPlayingVideo.enabled.value = !on },
+            onClick = { NowPlayingVideo.set(flow, key, !on) },
             label = { Text(if (on) "Switch to audio" else "Switch to video") },
             leadingIcon = { Icon(if (on) Icons.Rounded.MusicNote else Icons.Rounded.OndemandVideo, null, Modifier.size(18.dp)) },
         )
@@ -352,7 +365,7 @@ fun VideoButton(uri: String?, modifier: Modifier = Modifier) {
     if (!has) return
     IconButton(
         onClick = {
-            NowPlayingVideo.enabled.value = true
+            NowPlayingVideo.switchFor(uri).let { (flow, key) -> NowPlayingVideo.set(flow, key, true) }
             graph.player.play(PlayRequest(trackUris = listOf(uri)))
             navigator.openNowPlaying()
         },

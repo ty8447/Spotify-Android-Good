@@ -138,6 +138,25 @@ internal class SpotifyPlayer(
     /** Re-reads the snapshot/devices/volume. Main thread. */
     fun refresh() = invalidateState()
 
+    /** True for one published state: the queue title reads empty ([republishQueueTitle]). */
+    private var titleNudge = false
+
+    /**
+     * Sends the queue title (Android Auto's "playing from" next to the app icon) to controllers
+     * again. Media3 passes it on only when it changes, and drops it when it was set before the
+     * queue was available or while an error showed; it then stayed empty until the next playlist.
+     * Publishing it empty for one state and then again makes it a change. Main thread.
+     */
+    fun republishQueueTitle() {
+        titleNudge = true
+        invalidateState()
+        scope.launch {
+            kotlinx.coroutines.delay(300)
+            titleNudge = false
+            invalidateState()
+        }
+    }
+
     /**
      * The published state reads paused while another device plays, or a play of it is pending
      * (suppressed, [RemotePlayback]): what controllers see now. Main thread.
@@ -153,17 +172,23 @@ internal class SpotifyPlayer(
         RemotePlayback.playMeansPause(playback.snapshot.value, readsPaused, requesterPackage, localLoadPending)
 
     private fun contextTitle(s: PlaybackSnapshot): String? {
-        val ctx = s.context ?: return null
-        // The name the service looked up (playlists rarely carry one in the player state).
-        (contextName(ctx.uri) ?: ctx.name)?.takeIf { it.isNotBlank() }?.let { return it }
-        return when {
-            ctx.uri.contains(":collection") && ctx.uri.endsWith(":your-episodes") -> "Your Episodes"
-            ctx.type == ContextType.COLLECTION || ctx.uri.contains(":collection") -> "Liked Songs"
-            ctx.type == ContextType.ALBUM -> s.track?.album?.name
-            ctx.type == ContextType.ARTIST -> s.track?.artists?.firstOrNull()?.name
-            ctx.type == ContextType.SHOW -> s.track?.show?.name
-            else -> null
+        val ctx = s.context
+        if (ctx != null) {
+            // The name the service looked up (playlists rarely carry one in the player state).
+            (contextName(ctx.uri) ?: ctx.name)?.takeIf { it.isNotBlank() }?.let { return it }
+            when {
+                ctx.uri.contains(":collection") && ctx.uri.endsWith(":your-episodes") -> "Your Episodes"
+                ctx.type == ContextType.COLLECTION || ctx.uri.contains(":collection") -> "Liked Songs"
+                ctx.type == ContextType.ALBUM -> s.track?.album?.name
+                ctx.type == ContextType.ARTIST -> s.track?.artists?.firstOrNull()?.name
+                ctx.type == ContextType.SHOW -> s.track?.show?.name
+                else -> null
+            }?.takeIf { it.isNotBlank() }?.let { return it }
         }
+        // No resolvable context (a single song, radio, an unnamed context): name where the current
+        // track is from, so Android Auto's Now Playing still shows the album (or show) at the top.
+        val track = s.track ?: return null
+        return (if (track.isEpisode) track.show?.name else track.album?.name)?.takeIf { it.isNotBlank() }
     }
 
     override fun getState(): State {
@@ -217,7 +242,7 @@ internal class SpotifyPlayer(
             .setPlaylist(buildItems(w, s, remoteName))
             // The queue title: Android Auto shows it at the top of Now Playing ("Liked Songs", the
             // album, playlist or artist playing from), like Spotify.
-            .setPlaylistMetadata(MediaMetadata.Builder().setTitle(contextTitle(s)).build())
+            .setPlaylistMetadata(MediaMetadata.Builder().setTitle(if (titleNudge) null else contextTitle(s)).build())
             .setAudioAttributes(AUDIO_ATTRIBUTES)
             .setAudioSessionId(audioSessionId)
             .setSeekBackIncrementMs(EPISODE_SKIP_MS)
@@ -389,7 +414,20 @@ internal class SpotifyPlayer(
 
     // ---- handlers -------------------------------------------------------------------------------
 
+    /** Until then, a play is the one Media3 sends after a "Pause" row was picked: ignored. */
+    private var ignorePlayUntil = 0L
+
+    /** Android Auto's "Pause" row of the list that plays ([LibraryTree.pauseId]). Main thread. */
+    fun pauseFromBrowse() {
+        ignorePlayUntil = SystemClock.elapsedRealtime() + 2_000
+        track(controller.pauseAsync())
+    }
+
     override fun handleSetPlayWhenReady(playWhenReady: Boolean): ListenableFuture<*> {
+        if (playWhenReady && SystemClock.elapsedRealtime() < ignorePlayUntil) {
+            ignorePlayUntil = 0
+            return Futures.immediateVoidFuture()
+        }
         // Another device plays and the requester showed it paused (RemotePlayback): its play is a
         // toggle, so it pauses that device. Not while a media-session load is in flight: Media3
         // sends play right after a controller's setMediaItems, and that play belongs to the load

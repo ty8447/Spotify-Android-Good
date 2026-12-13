@@ -956,8 +956,8 @@ pub(crate) fn clear_restore() {
 /// without a gap instead of a restore point being frozen. Called before the teardown pauses
 /// anything; returns whether it did (docs/ARCHITECTURE.md §4.6). It keeps the track already
 /// playing; a new load meanwhile never swaps in another download (see [`Downloads::play_offline`]).
-pub(crate) fn hand_off_to_offline(generation: u64) -> bool {
-    offline::take_over(generation)
+pub(crate) fn hand_off_to_offline(generation: u64, rejoin: bool) -> bool {
+    offline::take_over(generation, rejoin)
 }
 
 /// The Player's thread died (see `offline::player_lost`).

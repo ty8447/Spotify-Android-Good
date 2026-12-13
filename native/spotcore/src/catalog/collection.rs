@@ -43,6 +43,9 @@ pub(crate) enum Set {
     Show,
     ListenLater,
     YlPin,
+    /// "Exclude from your taste profile": playlists and songs whose plays barely count toward
+    /// recommendations (the official app's collection-platform set `IGNOREINRECS`).
+    IgnoreInRecs,
 }
 
 impl Set {
@@ -53,10 +56,11 @@ impl Set {
             Set::Show => "show",
             Set::ListenLater => "listenlater",
             Set::YlPin => "ylpin",
+            Set::IgnoreInRecs => "ignoreinrecs",
         }
     }
 
-    const ALL: [Set; 5] = [Set::Collection, Set::Artist, Set::Show, Set::ListenLater, Set::YlPin];
+    const ALL: [Set; 6] = [Set::Collection, Set::Artist, Set::Show, Set::ListenLater, Set::YlPin, Set::IgnoreInRecs];
 }
 
 /// Where a URI is saved: a collection set, the rootlist (playlists) or nowhere.
@@ -843,6 +847,35 @@ pub(crate) async fn episodes(args: Value) -> AppResult<Value> {
             .or_else(|| e.cloned())
             .unwrap_or_else(|| metadata::placeholder_episode(uri)),
     })
+}
+
+/// `library.tasteExcluded {uri}` → `{excluded}`: whether a playlist or song is excluded from the
+/// user's taste profile.
+pub(crate) async fn taste_excluded_rpc(args: Value) -> AppResult<Value> {
+    #[derive(Deserialize)]
+    struct A {
+        uri: String,
+    }
+    let a: A = parse_args(args)?;
+    let session = engine::session()?;
+    let user = username(&session)?;
+    let found = contains_set(&session, &user, Set::IgnoreInRecs, std::slice::from_ref(&a.uri)).await?;
+    Ok(json!({ "excluded": found.first().copied().unwrap_or(false) }))
+}
+
+/// `library.setTasteExcluded {uri, excluded}`: "Exclude from your taste profile" (or include it
+/// again), as the official app does it.
+pub(crate) async fn set_taste_excluded_rpc(args: Value) -> AppResult<Value> {
+    #[derive(Deserialize)]
+    struct A {
+        uri: String,
+        excluded: bool,
+    }
+    let a: A = parse_args(args)?;
+    let session = engine::session()?;
+    let user = username(&session)?;
+    write_set(&session, &user, Set::IgnoreInRecs, std::slice::from_ref(&a.uri), !a.excluded).await?;
+    Ok(json!({ "excluded": a.excluded }))
 }
 
 pub(crate) async fn contains_rpc(args: Value) -> AppResult<Value> {

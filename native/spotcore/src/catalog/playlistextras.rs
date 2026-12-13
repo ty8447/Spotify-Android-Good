@@ -78,11 +78,17 @@ pub(crate) fn parse_audio_attributes(b: &[u8]) -> Value {
     for (f, v, s) in fields(b) {
         match f {
             1 => bpm = f64::from_bits(v),
-            2 => key = fields(s).iter().find(|x| x.0 == 1).map(|x| text(x.2)).unwrap_or_default(),
-            3 => for (g, _, t) in fields(s) {
+            // Key{1: name, 2: mode, 3: Camelot{1: "8A", 2: color}}
+            2 => for (g, _, k) in fields(s) {
                 match g {
-                    1 => camelot = text(t),
-                    2 => color = text(t),
+                    1 => key = text(k),
+                    3 => for (h, _, t) in fields(k) {
+                        match h {
+                            1 => camelot = text(t),
+                            2 => color = text(t),
+                            _ => {}
+                        }
+                    },
                     _ => {}
                 }
             },
@@ -377,10 +383,10 @@ mod tests {
         assert_eq!(r[0]["uri"], "spotify:track:abc");
         assert_eq!(r[0]["artists"], "CharlestheFirst");
         assert_eq!(r[0]["image"], "https://i");
-        // AudioAttributes{1: 70.0, 2: {1: "D"}, 3: {1: "10A", 2: "#B4A7FF"}}
+        // AudioAttributes{1: 70.0, 2: {1: "D", 3: {1: "10A", 2: "#B4A7FF"}}}
         let mut b = vec![0x09];
         b.extend(70.0f64.to_bits().to_le_bytes());
-        b.extend([0x12, 0x03, 0x0a, 0x01, b'D', 0x1a, 0x0e, 0x0a, 0x03]);
+        b.extend([0x12, 0x13, 0x0a, 0x01, b'D', 0x1a, 0x0e, 0x0a, 0x03]);
         b.extend(b"10A");
         b.extend([0x12, 0x07]);
         b.extend(b"#B4A7FF");
@@ -397,4 +403,30 @@ mod tests {
         assert_eq!(t[0].2, vec!["spotify:album:a".to_string()]);
         assert_eq!(tag_class(&t[0].0), "Genres");
     }
+}
+
+/// `playlist.stats {uri}` → `{followers, totalDurationMs}`: how many people saved the playlist
+/// (Spotify's "saves", from the web player's `fetchPlaylist`) and how long all of it plays; a
+/// field is left out when it isn't known.
+pub(crate) async fn stats(args: Value) -> AppResult<Value> {
+    #[derive(Deserialize)]
+    struct A {
+        uri: String,
+    }
+    let a: A = parse_args(args)?;
+    let session = engine::session()?;
+    let vars = json!({ "uri": a.uri, "offset": 0, "limit": 1, "enableWatchFeedEntrypoint": false });
+    // Each half is optional: a failed lookup leaves its field out rather than failing the call.
+    let (answer, duration) = tokio::join!(
+        super::pathfinder::query(&session, "fetchPlaylist", vars),
+        super::playlist::total_duration_ms(&session, &a.uri),
+    );
+    let mut out = serde_json::Map::new();
+    if let Some(n) = answer.ok().and_then(|a| a.data.pointer("/playlistV2/followers").and_then(Value::as_u64)) {
+        out.insert("followers".into(), json!(n));
+    }
+    if let Ok(Some(ms)) = duration {
+        out.insert("totalDurationMs".into(), json!(ms));
+    }
+    Ok(Value::Object(out))
 }

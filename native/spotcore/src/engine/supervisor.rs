@@ -754,7 +754,7 @@ impl Supervisor {
                         let new = super::settings();
                         if new.offline {
                             // Downloaded playback of this device keeps playing in offline mode.
-                            if live.device.is_some() && connect::hand_off_to_offline(live.generation) {
+                            if live.device.is_some() && connect::hand_off_to_offline(live.generation, false) {
                                 log::info!("offline mode: the downloads keep playing offline");
                             }
                             connector::teardown(live, false).await;

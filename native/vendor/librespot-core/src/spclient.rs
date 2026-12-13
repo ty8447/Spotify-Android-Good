@@ -46,6 +46,8 @@ component! {
         accesspoint: Option<SocketAddress> = None,
         strategy: RequestStrategy = RequestStrategy::default(),
         client_token: Option<Token> = None,
+        // SPOTIFYGOOD: see `android_client_token`
+        android_client_token: Option<Token> = None,
     }
 }
 
@@ -189,12 +191,44 @@ impl SpClient {
 
         debug!("Client token unavailable or expired, requesting new token.");
 
+        // SPOTIFYGOOD: the request itself moved to `request_client_token`
+        let client_token = self
+            .request_client_token(OS, spotify_semantic_version())
+            .await?;
+        let access_token = client_token.access_token.clone();
+        self.lock(|inner| inner.client_token = Some(client_token));
+        Ok(access_token)
+    }
+
+    // SPOTIFYGOOD: a client token of the Android app at `version`. Services that answer by
+    // platform (the account attributes) give the mobile ones to a request carrying it; the bearer
+    // stays the session's own.
+    pub async fn android_client_token(&self, version: &str) -> Result<String, Error> {
+        let cached = self.lock(|inner| {
+            inner
+                .android_client_token
+                .as_ref()
+                .filter(|token| !token.is_expired())
+                .map(|token| token.access_token.clone())
+        });
+        if let Some(token) = cached {
+            return Ok(token);
+        }
+        let token = self
+            .request_client_token("android", version.to_owned())
+            .await?;
+        let access_token = token.access_token.clone();
+        self.lock(|inner| inner.android_client_token = Some(token));
+        Ok(access_token)
+    }
+
+    async fn request_client_token(&self, os: &str, version: String) -> Result<Token, Error> {
         let mut request = ClientTokenRequest::new();
         request.request_type = ClientTokenRequestType::REQUEST_CLIENT_DATA_REQUEST.into();
 
         let client_data = request.mut_client_data();
 
-        client_data.client_version = spotify_semantic_version();
+        client_data.client_version = version;
 
         // Current state of affairs: keymaster ID works on all tested platforms, but may be phased out,
         // so it seems a good idea to mimick the real clients. `self.session().client_id()` returns the
@@ -202,7 +236,6 @@ impl SpClient {
         // on macOS and Windows. On Android and iOS we can send a platform-specific client ID and are
         // then presented with a hash cash challenge. On Linux, we have to pass the old keymaster ID.
         // We delegate most of this logic to `SessionConfig`.
-        let os = OS;
         let client_id = match os {
             "macos" | "windows" => self.session().client_id(),
             os => SessionConfig::default_for_os(os).client_id,
@@ -365,32 +398,25 @@ impl SpClient {
         };
 
         let granted_token = token_response.granted_token();
-        let access_token = granted_token.token.to_owned();
-
-        self.lock(|inner| {
-            let client_token = Token {
-                access_token: access_token.clone(),
-                expires_in: Duration::from_secs(
-                    granted_token
-                        .refresh_after_seconds
-                        .try_into()
-                        .unwrap_or(7200),
-                ),
-                token_type: "client-token".to_string(),
-                scopes: granted_token
-                    .domains
-                    .iter()
-                    .map(|d| d.domain.clone())
-                    .collect(),
-                timestamp: SystemTime::now(),
-            };
-
-            inner.client_token = Some(client_token);
-        });
 
         trace!("Got client token: {granted_token:?}");
 
-        Ok(access_token)
+        Ok(Token {
+            access_token: granted_token.token.to_owned(),
+            expires_in: Duration::from_secs(
+                granted_token
+                    .refresh_after_seconds
+                    .try_into()
+                    .unwrap_or(7200),
+            ),
+            token_type: "client-token".to_string(),
+            scopes: granted_token
+                .domains
+                .iter()
+                .map(|d| d.domain.clone())
+                .collect(),
+            timestamp: SystemTime::now(),
+        })
     }
 
     pub async fn request_with_protobuf<M: Message + MessageFull>(

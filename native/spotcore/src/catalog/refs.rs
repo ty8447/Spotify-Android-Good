@@ -26,15 +26,30 @@ pub(crate) fn artist_media(a: &ArtistRef) -> MediaRef {
     MediaRef { kind: MediaType::Artist, uri: a.uri.clone(), name: a.name.clone(), subtitle: None, images: a.images.clone() }
 }
 
+/// Whether a playlist owner's bare `username` is a human-readable handle (an old-style account
+/// name) rather than an opaque account id. Modern Spotify accounts have ids like
+/// `31m4z...` — a long run of letters and digits with no separators — which should never be shown
+/// to the user in place of a display name. Legacy handles ("jsmith", "cole.r") are shorter and
+/// usually carry separators or vowel patterns, so they stay.
+fn readable_username(username: &str) -> bool {
+    let opaque = username.len() >= 22 && username.chars().all(|c| c.is_ascii_alphanumeric());
+    let hex_id = username.len() >= 16 && username.chars().all(|c| c.is_ascii_hexdigit());
+    !username.is_empty() && !opaque && !hex_id
+}
+
 pub(crate) fn playlist_media(p: &PlaylistRef) -> MediaRef {
     MediaRef {
         kind: MediaType::Playlist,
         uri: p.uri.clone(),
         name: p.name.clone(),
-        subtitle: p
-            .description
-            .clone()
-            .or_else(|| p.owner.as_ref().map(|o| o.display_name.clone().unwrap_or_else(|| o.username.clone()))),
+        // Prefer the description, then the owner's resolved display name. Fall back to the bare
+        // username only when it reads like a real handle — never a raw opaque account id (see
+        // `readable_username`), so Recents shelves read "Cole R." or nothing, not "31m4z…".
+        subtitle: p.description.clone().or_else(|| {
+            p.owner.as_ref().and_then(|o| {
+                o.display_name.clone().or_else(|| Some(o.username.clone()).filter(|u| readable_username(u)))
+            })
+        }),
         images: p.images.clone(),
     }
 }
@@ -151,6 +166,29 @@ mod tests {
         assert_eq!(collection_media("spotify:user:alice:collection:your-episodes").unwrap().name, "Your Episodes");
         assert!(collection_media("spotify:user:alice:collection:artist:x").is_none());
         assert!(collection_media("spotify:station:artist:x").is_none());
+    }
+
+    #[test]
+    fn playlist_owner_subtitle_hides_opaque_ids() {
+        use crate::models::PlaylistOwner;
+        let mk = |description: Option<&str>, username: &str, display: Option<&str>| {
+            playlist_media(&PlaylistRef {
+                uri: "spotify:playlist:x".into(),
+                name: "P".into(),
+                description: description.map(str::to_string),
+                owner: Some(PlaylistOwner { username: username.into(), display_name: display.map(str::to_string) }),
+                ..Default::default()
+            })
+            .subtitle
+        };
+        // Description wins; then a resolved display name.
+        assert_eq!(mk(Some("chill vibes"), "31m4z6k7q9w2e5r8t1y4u7i0o3a6", None).as_deref(), Some("chill vibes"));
+        assert_eq!(mk(None, "31m4z6k7q9w2e5r8t1y4u7i0o3a6", Some("Cole R.")).as_deref(), Some("Cole R."));
+        // An opaque modern id with no display name is hidden rather than shown raw.
+        assert_eq!(mk(None, "31m4z6k7q9w2e5r8t1y4u7i0o3a6", None), None);
+        // A readable legacy handle still shows.
+        assert_eq!(mk(None, "jsmith", None).as_deref(), Some("jsmith"));
+        assert_eq!(mk(None, "cole.r", None).as_deref(), Some("cole.r"));
     }
 
     #[test]

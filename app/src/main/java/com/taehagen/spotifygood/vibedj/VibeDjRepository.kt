@@ -57,6 +57,24 @@ class VibeDjRepository(private val graph: AppGraph) {
     val analyzeDownloads: StateFlow<Boolean> = _analyzeDownloads.asStateFlow()
 
     /**
+     * When "This playlist" is the source: top a short playlist or album up with similar songs from
+     * Spotify. Off by default, so Vibe DJ stays within the chosen playlist/album and never pulls in
+     * songs from elsewhere unless asked.
+     */
+    private val _fillContext = MutableStateFlow(prefsFile.getBoolean(KEY_FILL_CONTEXT, false))
+    val fillContext: StateFlow<Boolean> = _fillContext.asStateFlow()
+
+    fun setFillContext(on: Boolean) {
+        _fillContext.value = on
+        prefsFile.edit().putBoolean(KEY_FILL_CONTEXT, on).apply()
+        if (state.value.active) graph.appScope.launch {
+            runCatching {
+                graph.rpc.callRaw("dj.setPool", rpcArgs { put("pool", json.encodeToJsonElement(buildPool(effectiveSource()))); put("append", false) })
+            }
+        }
+    }
+
+    /**
      * Playlists and albums (This playlist) or downloads (Downloads) chosen to mix from instead of
      * the playing playlist or every download; empty: those defaults.
      */
@@ -184,7 +202,12 @@ class VibeDjRepository(private val graph: AppGraph) {
         }
     }
 
-    fun stop() = graph.rpc.fire("dj.stop")
+    /** Ends the set; its chosen playlists and downloads are cleared, so the next one doesn't take them in unasked. */
+    fun stop() {
+        graph.rpc.fire("dj.stop")
+        _picks.value = emptyMap()
+        prefsFile.edit().remove(KEY_PICKS).apply()
+    }
 
     @Serializable
     private data class History(val uris: List<String> = emptyList())
@@ -211,6 +234,31 @@ class VibeDjRepository(private val graph: AppGraph) {
         r.playlists.map { DjPick(it.uri, it.name, "playlist", it.images.best(120), it.owner?.displayName) } +
             r.albums.map { DjPick(it.uri, it.name, "album", it.images.best(120), it.artists.firstOrNull()?.name) }
     }.getOrDefault(emptyList())
+
+    /** The songs of a playlist, album or Liked Songs for the picker (the downloaded ones only for
+     *  [downloadsOnly]), each marked as coming from it. */
+    suspend fun listSongs(list: DjPick, downloadsOnly: Boolean): List<DjPick> {
+        val stored = downloaded(hidden = false)
+        val uris = picked(listOf(list), downloadsOnly).let { u -> if (downloadsOnly) u.filter { it in stored } else u }
+        val metas = uris.filter { it !in stored }.chunked(50).flatMap { tracks(it).entries }.associate { it.key to it.value }
+        return uris.map { u ->
+            val t = stored[u] ?: metas[u]
+            DjPick(u, t?.name ?: "…", "track", t?.album?.images?.best(120), t?.artists?.firstOrNull()?.name, from = list.uri)
+        }
+    }
+
+    /** The songs of the lists among [chosen] (downloaded ones), to gray out songs they already include. */
+    suspend fun coveredBy(chosen: List<DjPick>): Set<String> =
+        chosen.filter { it.kind != "track" }.flatMap { picked(listOf(it), true) }.toSet()
+
+    @Serializable
+    data class VibeCounts(val counts: Map<String, Int> = emptyMap(), val analyzed: Int = 0, val total: Int = 0)
+
+    /** How many songs suit each event: the running set's pool, or what Start would mix from. */
+    suspend fun vibeCounts(active: Boolean): VibeCounts? = runCatching {
+        val uris = if (active) null else poolTracks().map { it.uri }
+        graph.rpc.callOffMain<VibeCounts>("dj.vibes", rpcArgs { uris?.let { put("uris", json.encodeToJsonElement(it)) } })
+    }.getOrNull()
 
     /** Downloaded playlists, albums and Liked Songs, then every downloaded song, for the downloads picker. */
     suspend fun downloadPicks(): List<DjPick> {
@@ -355,8 +403,10 @@ class VibeDjRepository(private val graph: AppGraph) {
                     }.getOrNull()
                     else -> null
                 }
-                // Anything else (or too few songs): songs from Spotify that match the playing one.
-                if (!offline && (all == null || all.size < MIN_CONTEXT_POOL)) {
+                // A short (or unresolved) context is topped up with songs Spotify matches to the
+                // playing one — but only when the user has asked for it. By default Vibe DJ stays
+                // within the chosen playlist or album and pulls in nothing from elsewhere.
+                if (!offline && _fillContext.value && (all == null || all.size < MIN_CONTEXT_POOL)) {
                     val seed = snap.track?.uri ?: return emptyList()
                     val radio = radioPool(seed, local)
                     val own = named(all.orEmpty(), local)
@@ -396,6 +446,7 @@ class VibeDjRepository(private val graph: AppGraph) {
         /** Below this many songs, the context is topped up with Spotify radio. */
         private const val MIN_CONTEXT_POOL = 25
         private const val KEY_BACKGROUND = "analyzeDownloads"
+        private const val KEY_FILL_CONTEXT = "fillContext"
         private const val WORK_NAME = "vibedj-analysis"
         private const val MAX_POOL = 400
     }

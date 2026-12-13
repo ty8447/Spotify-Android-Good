@@ -7,6 +7,12 @@
 
     <!-- Network -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Android Auto: Now Playing as a Car App Library media template (NowPlayingCarService). -->
+    <uses-permission android:name="androidx.car.app.MEDIA_TEMPLATES" />
+    <!-- Our own Now Playing is drawn on the car app surface (NowPlayingCanvas), which a host shows
+         behind a navigation template. -->
+    <uses-permission android:name="androidx.car.app.ACCESS_SURFACE" />
+    <uses-permission android:name="androidx.car.app.NAVIGATION_TEMPLATES" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
     <!-- Zeroconf login (mDNS) only while the login screen is visible; also the prerequisite for the
@@ -66,6 +72,32 @@
         <meta-data
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc" />
+        <meta-data
+            android:name="androidx.car.app.minCarApiLevel"
+            android:value="8" />
+
+        <!-- The app in Android Auto, as a templated media app (as Spotify's). Android Auto uses its
+             Now Playing, with the "playing from" title, only when the app itself is one. -->
+        <service
+            android:name=".auto.NowPlayingCarService"
+            android:exported="true"
+            android:icon="@mipmap/ic_launcher"
+            android:label="@string/app_name">
+            <intent-filter>
+                <action android:name="androidx.car.app.CarAppService" />
+                <category android:name="androidx.car.app.category.MEDIA" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="androidx.car.app.media.MEDIA_SHOW_PLAYBACK_VIEW" />
+                <action android:name="androidx.car.app.media.action.SHOW_MEDIA_PLAYBACK" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="androidx.car.app.category.MEDIA" />
+            </intent-filter>
+            <!-- The white logo next to the title on Now Playing. -->
+            <meta-data
+                android:name="androidx.car.app.TintableAttributionIcon"
+                android:resource="@drawable/pb_ic_auto_logo" />
+        </service>
 
         <!-- singleTop: a launcher tap must not clear the login Custom Tab above it (singleTask
              did); requests from outside come through LinkActivity. The app starts it only with

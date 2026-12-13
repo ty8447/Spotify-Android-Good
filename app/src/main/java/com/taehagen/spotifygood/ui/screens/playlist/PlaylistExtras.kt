@@ -3,7 +3,10 @@ package com.taehagen.spotifygood.ui.screens.playlist
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -38,6 +41,7 @@ import com.taehagen.spotifygood.AppGraph
 import com.taehagen.spotifygood.model.best
 import com.taehagen.spotifygood.ui.components.Artwork
 import kotlinx.serialization.Serializable
+import kotlin.math.roundToInt
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -82,16 +86,23 @@ internal fun rememberAudioAttributes(graph: AppGraph, uris: List<String>, enable
     return known
 }
 
-/** "70 bpm" over a colored Camelot key ("10A"), as in Spotify's mixed playlists. */
+/** "128 bpm" over a colored Camelot key ("8A") and the song's length ("02:20"), as in Spotify's mixed playlists. */
 @Composable
-internal fun BpmKeyBadge(attr: AudioAttr?) {
-    if (attr == null || attr.bpm <= 0) return
+internal fun BpmKeyBadge(attr: AudioAttr?, durationMs: Long? = null) {
+    val hasBpm = attr != null && attr.bpm > 0
+    if (!hasBpm && durationMs == null) return
     Column(horizontalAlignment = Alignment.End, modifier = Modifier.padding(end = 4.dp)) {
-        Text("${attr.bpm.toInt()} bpm", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold)
-        if (attr.camelot.isNotBlank()) {
-            val tint = runCatching { Color(android.graphics.Color.parseColor(attr.color)) }.getOrDefault(MaterialTheme.colorScheme.surfaceContainerHighest)
-            Text(attr.camelot, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color.Black,
-                modifier = Modifier.background(tint, RoundedCornerShape(4.dp)).padding(horizontal = 5.dp, vertical = 1.dp))
+        if (hasBpm) Text("${attr!!.bpm.roundToInt()} bpm", style = MaterialTheme.typography.bodyMedium)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            if (attr != null && attr.camelot.isNotBlank()) {
+                val tint = runCatching { Color(android.graphics.Color.parseColor(attr.color)) }.getOrDefault(MaterialTheme.colorScheme.surfaceContainerHighest)
+                Text(attr.camelot, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Color.Black,
+                    modifier = Modifier.background(tint, RoundedCornerShape(4.dp)).padding(horizontal = 5.dp, vertical = 1.dp))
+            }
+            if (durationMs != null && durationMs > 0) {
+                Spacer(Modifier.width(6.dp))
+                Text(mmss(durationMs), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
         }
     }
 }
@@ -144,7 +155,7 @@ internal fun LazyListScope.recommendedSongs(
                 Text(song.artists, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (mixed) BpmKeyBadge(attrs[song.uri])
+            if (mixed) BpmKeyBadge(attrs[song.uri], song.durationMs)
             IconButton(onClick = { onAdd(song) }) { Icon(Icons.Rounded.AddCircleOutline, contentDescription = "Add to this playlist") }
         }
     }
@@ -307,6 +318,30 @@ internal fun MixChip(mixed: Boolean, changes: PlaylistChanges) {
         leadingIcon = { Icon(androidx.compose.material.icons.Icons.Rounded.AllInclusive, null, Modifier.size(18.dp)) },
         label = { Text("Mix") },
     )
+}
+
+/**
+ * Between two songs of a mixed playlist: the transition's name (Spotify's stored one, or "Auto"
+ * when the player works it out as it plays), its length and whether the beats are matched.
+ */
+@Composable
+internal fun TransitionMarker(t: com.taehagen.spotifygood.model.MixTransition?) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier.fillMaxWidth().padding(start = 28.dp, end = 16.dp).height(22.dp),
+    ) {
+        Box(Modifier.width(2.dp).fillMaxHeight().background(MaterialTheme.colorScheme.primary.copy(alpha = 0.5f), RoundedCornerShape(1.dp)))
+        Spacer(Modifier.width(18.dp))
+        Icon(androidx.compose.material.icons.Icons.Rounded.AllInclusive, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(14.dp))
+        Spacer(Modifier.width(6.dp))
+        val parts = listOfNotNull(
+            t?.name ?: "Auto",
+            t?.durationMs?.takeIf { it > 0 }?.let { "%.0fs".format(it / 1000) },
+            "beatmatched".takeIf { t?.beatmatched == true },
+        )
+        Text(parts.joinToString(" • "), style = MaterialTheme.typography.labelMedium, color = muted, fontWeight = FontWeight.Medium)
+    }
 }
 
 /** A prompted playlist's note under its song. */

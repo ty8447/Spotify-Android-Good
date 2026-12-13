@@ -98,7 +98,7 @@ class ResumeFallbackTest {
         assertTrue(resume(NativeErrorCode.NOT_CONNECTED, reach = EngineReach.OFFLINE))
         assertTrue(resume(NativeErrorCode.UNAVAILABLE, reach = EngineReach.CONNECTING))
         assertFalse(resume(NativeErrorCode.UNAVAILABLE, reach = EngineReach.OFFLINE))
-        assertFalse(resume(NativeErrorCode.UNAVAILABLE, reach = EngineReach.ONLINE))
+        assertTrue("Connect state lost after the app was closed", resume(NativeErrorCode.UNAVAILABLE, reach = EngineReach.ONLINE))
         assertFalse("mirroring a remote device", resume(NativeErrorCode.NOT_CONNECTED, remote = true))
         assertFalse(resume(NativeErrorCode.UNAVAILABLE, remote = true, reach = EngineReach.CONNECTING))
         assertFalse(resume(NativeErrorCode.NETWORK))

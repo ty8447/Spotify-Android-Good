@@ -707,13 +707,74 @@ data class CollectionChangeItem(val uri: String, val removed: Boolean = false)
 @Serializable
 data class CollectionChangedPush(val set: String, val items: List<CollectionChangeItem> = emptyList()) : LibraryPush
 
+/** This song's stored transition, when it's into [next] (a reordered playlist keeps the old ones: they no longer play). */
+fun PlaylistItem.transitionInto(next: PlaylistItem?): MixTransition? =
+    transition?.takeIf { next != null && (it.bUri.isEmpty() || it.bUri == next.uri || it.bUri == next.track?.uri) }
+
 /** A mixed playlist's stored transition between two songs (Spotify's `automix` recipe). */
 @Serializable
 data class MixTransition(
+    val aUri: String = "",
+    val bUri: String = "",
     val startAMs: Double = 0.0,
     val startBMs: Double = 0.0,
     val durationMs: Double = 0.0,
+    val speedA: Double = 1.0,
+    val speedB: Double = 1.0,
+    val bpmA: Float = 0f,
+    val bpmB: Float = 0f,
     val beatmatched: Boolean = false,
     /** fade | cut | beatmatchedFade | beatmatchedCut */
     val preset: String = "fade",
-)
+    /** Spotify's transition style (`Preset.id`): 1 Fade, 2 Blend, 3 Rise, 11 Slam, … ([name]). */
+    val presetId: Int = 0,
+    /** The transition as stored (base64), sent back when it's edited. */
+    val raw: String = "",
+    /** Edited by someone (not Spotify's Auto). */
+    val custom: Boolean = false,
+    /** Overlap length in bars. */
+    val bars: Int = 0,
+    /** The layers playing (volume, EQ, filter, effects, looping style ids). */
+    val styles: MixStyles = MixStyles(),
+) {
+    /** The name Spotify shows between the two songs: Auto, the preset picked, or Custom with a layer changed. */
+    val name: String get() = when {
+        !custom -> "Auto"
+        raw.isNotBlank() && styles != presetStyles(presetId) -> "Custom"
+        else -> presetName(presetId)
+    }
+
+    companion object {
+        /** A preset's own layers (as `preset_styles` in the core's mix.rs). */
+        fun presetStyles(id: Int): MixStyles = when (id) {
+            0 -> MixStyles(0, 0, 0, 0, 0)
+            2 -> MixStyles(7, 1, 0, 0, 0)
+            3 -> MixStyles(7, 10, 13, 0, 0)
+            4 -> MixStyles(5, 4, 7, 0, 0)
+            11 -> MixStyles(1, 0, 0, 0, 0)
+            17 -> MixStyles(7, 4, 11, 0, 0)
+            20 -> MixStyles(9, 10, 14, 5, 0)
+            21 -> MixStyles(9, 10, 14, 3, 0)
+            22 -> MixStyles(6, 4, 0, 1, 0)
+            else -> MixStyles(6, 4, 0, 0, 0)
+        }
+
+        fun presetName(id: Int): String = when (id) {
+            0 -> "No transition"
+            1 -> "Fade"
+            2 -> "Blend"
+            3 -> "Rise"
+            4 -> "Melt"
+            11 -> "Slam"
+            17 -> "Wave"
+            20 -> "Dissolve"
+            21 -> "Surge"
+            22 -> "Afterglow"
+            else -> "Custom"
+        }
+    }
+}
+
+/** A transition's layers, as Spotify's editor lists them (style ids; 0 = None). */
+@Serializable
+data class MixStyles(val volume: Int = 0, val eq: Int = 0, val filter: Int = 0, val fx: Int = 0, val looping: Int = 0)

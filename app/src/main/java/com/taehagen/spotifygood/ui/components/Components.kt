@@ -283,6 +283,10 @@ fun TrackRow(
      * can start; false for lists where that doesn't fit (the Queue, playlist edit mode, pickers).
      */
     swipeToQueue: Boolean = true,
+    /** Shown in place of the album cover (a music video's thumbnail in video mode). */
+    artworkUrl: String? = null,
+    /** Before the artwork (selection checkboxes). */
+    leading: (@Composable () -> Unit)? = null,
     trailing: (@Composable () -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -327,10 +331,15 @@ fun TrackRow(
                     .alpha(if (dimmed) DISABLED_ALPHA else 1f),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                leading?.invoke()
                 when {
-                    showArtwork -> Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                    // A video thumbnail keeps the video's 16:9 shape (the text beside it makes room).
+                    showArtwork -> Box(
+                        if (artworkUrl != null) Modifier.size(width = 85.dp, height = 48.dp) else Modifier.size(48.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
                         Artwork(
-                            url = track.album?.images?.best(120),
+                            url = artworkUrl ?: track.album?.images?.best(120),
                             contentDescription = null,
                             modifier = Modifier.matchParentSize(),
                         )
@@ -714,8 +723,13 @@ fun MediaCard(
     size: Dp = 150.dp,
     pinned: Boolean = false,
     onLongClick: (() -> Unit)? = null,
+    /** In place of [MediaRef.subtitle] ("Mixed Playlist • Cole", as Your Library's list reads). */
+    subtitle: String? = null,
+    /** A small icon before the subtitle (a mixed or prompted playlist's). */
+    badge: androidx.compose.ui.graphics.vector.ImageVector? = null,
 ) {
     val isArtist = ref.type == MediaType.ARTIST
+    val sub = subtitle ?: ref.subtitle
     val moreLabel = stringResource(R.string.shell_cd_more_options_for, ref.name)
     Column(
         modifier = modifier
@@ -744,15 +758,19 @@ fun MediaCard(
             overflow = TextOverflow.Ellipsis,
             textAlign = if (isArtist) TextAlign.Center else TextAlign.Start,
         )
-        if (pinned || !ref.subtitle.isNullOrBlank()) {
+        if (pinned || !sub.isNullOrBlank()) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (pinned) {
                     Icon(Icons.Rounded.PushPin, contentDescription = "Pinned",
                         tint = Color(0xFF1ED760), modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
                 }
-                if (!ref.subtitle.isNullOrBlank()) Text(
-                    text = ref.subtitle,
+                if (badge != null) {
+                    Icon(badge, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                }
+                if (!sub.isNullOrBlank()) Text(
+                    text = sub,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 2,

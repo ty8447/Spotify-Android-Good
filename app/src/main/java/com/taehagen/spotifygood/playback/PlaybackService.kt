@@ -238,6 +238,7 @@ class PlaybackService : MediaLibraryService() {
             // starts (Tap to resume, background local audio) have no controller, and only an added
             // session gets the media notification and the foreground promotion.
             .also(::addSession)
+        platformToken = session?.platformToken
 
         setListener(object : MediaSessionService.Listener {
             override fun onForegroundServiceStartNotAllowedException() = onForegroundStartNotAllowed()
@@ -354,6 +355,7 @@ class PlaybackService : MediaLibraryService() {
 
     override fun onDestroy() {
         isRunning = false
+        platformToken = null
         current = null
         mediaForeground = false
         PausedIdleAlarm.cancel(this)
@@ -534,6 +536,19 @@ class PlaybackService : MediaLibraryService() {
                         player.refresh()
                     }
                 }
+        }
+        lifecycleScope.launch {
+            // Android Auto's Play / Pause row of the list that plays (and of the one that stopped).
+            var shown = emptyList<String>()
+            combine(playback.snapshot, graph.player.requestedContext) { s, requested ->
+                val playing = s.status == com.taehagen.spotifygood.model.PlaybackStatus.PLAYING ||
+                    s.status == com.taehagen.spotifygood.model.PlaybackStatus.LOADING
+                val ctx = s.context?.uri?.takeIf { it.isNotBlank() && !it.startsWith(MediaIds.WEB_API_CONTEXT) } ?: requested
+                if (playing) LibraryTree.listIdsOf(ctx) else emptyList()
+            }.distinctUntilChanged().collect { now ->
+                (shown + now).distinct().forEach { session?.notifyChildrenChanged(it, Int.MAX_VALUE, null) }
+                shown = now
+            }
         }
         lifecycleScope.launch {
             // Android Auto orders its tabs by the network (Downloads first offline): re-read the
@@ -969,7 +984,8 @@ class PlaybackService : MediaLibraryService() {
             // A car controller (Auto / Automotive) selects the last-used media source on connect by
             // its session's current item; with an empty player it skips us until the user taps. Stage
             // the stored session (paused: setMediaItem + prepare, never play) so we are auto-selected.
-            if (session.isAutomotiveController(controller) || session.isAutoCompanionController(controller)) {
+            val ownCarApp = controller.uid == Process.myUid() && controller.connectionHints.getBoolean(HINT_CAR)
+            if (ownCarApp || session.isAutomotiveController(controller) || session.isAutoCompanionController(controller)) {
                 if (!loggedLegacyCarConnection) {
                     loggedLegacyCarConnection = true
                     DiagnosticLogs.record(DiagnosticLogs.Level.INFO, "car", "legacy_session_connected")
@@ -977,6 +993,12 @@ class PlaybackService : MediaLibraryService() {
                 stageResumeForAutoSelect()
             }
             return Futures.immediateFuture(builder.build())
+        }
+
+        override fun onPostConnect(session: MediaSession, controller: ControllerInfo) {
+            // Android Auto (and any controller) gets the "playing from" title even when Media3
+            // dropped it earlier (see SpotifyPlayer.republishQueueTitle).
+            if (this@PlaybackService::player.isInitialized) main.postDelayed({ player.republishQueueTitle() }, 500)
         }
 
         /**
@@ -1033,8 +1055,11 @@ class PlaybackService : MediaLibraryService() {
             session: MediaLibrarySession,
             browser: ControllerInfo,
             params: LibraryParams?,
-        ): ListenableFuture<LibraryResult<MediaItem>> =
-            Futures.immediateFuture(LibraryResult.ofItem(tree.root(params), tree.rootParams(params)))
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            com.taehagen.spotifygood.diagnostics.DiagnosticLogs.record(com.taehagen.spotifygood.diagnostics.DiagnosticLogs.Level.INFO, "car", "browser_root",
+                "pkg=${browser.packageName}, recent=${params?.isRecent == true}")
+            return Futures.immediateFuture(LibraryResult.ofItem(tree.root(params), tree.rootParams(params)))
+        }
 
         override fun onGetItem(
             session: MediaLibrarySession,
@@ -1131,6 +1156,11 @@ class PlaybackService : MediaLibraryService() {
             val first = mediaItems.firstOrNull()
             // Android Auto "Add to playlist" picker: a row adds the current track; nothing plays.
             if (first != null && tree.addCurrentTrackTo(first.mediaId, graph.playback.snapshot.value.track?.uri)) {
+                return@future MediaItemsWithStartPosition(emptyList(), 0, C.TIME_UNSET)
+            }
+            // A playing list's "Pause" row (Android Auto): pause, and ignore the play that follows.
+            if (first != null && LibraryTree.isPauseId(first.mediaId)) {
+                withContext(Dispatchers.Main) { player.pauseFromBrowse() }
                 return@future MediaItemsWithStartPosition(emptyList(), 0, C.TIME_UNSET)
             }
             // A playback request (voice search needs the session too).
@@ -1299,6 +1329,14 @@ class PlaybackService : MediaLibraryService() {
             private set
 
         @Volatile private var current: WeakReference<PlaybackService>? = null
+
+        /** Connection hint of our own Android Auto screens (`auto/CarBrowse.kt`). */
+        const val HINT_CAR = "com.taehagen.spotifygood.CAR"
+
+        /** The media session's platform token, while the service runs (Android Auto's car Now Playing). */
+        @Volatile
+        var platformToken: android.media.session.MediaSession.Token? = null
+            private set
 
         /** The paused-idle alarm fired ([PausedIdleAlarmReceiver], main thread). */
         internal fun onPausedIdleAlarm() {

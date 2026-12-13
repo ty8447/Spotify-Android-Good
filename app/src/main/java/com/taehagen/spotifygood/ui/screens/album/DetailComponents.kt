@@ -668,6 +668,8 @@ internal fun SubsectionTitle(text: String, modifier: Modifier = Modifier) {
 internal fun durationText(ms: Long, withSeconds: Boolean = false): String {
     val parts = durationParts(ms)
     return when {
+        // "2 hr" on the hour (Spotify leaves out "0 min").
+        parts.hours > 0 && parts.minutes == 0L -> stringResource(R.string.detail_duration_hr, parts.hours.toInt())
         parts.hours > 0 -> stringResource(R.string.detail_duration_hr_min, parts.hours.toInt(), parts.minutes.toInt())
         parts.minutes > 0 && withSeconds && parts.seconds > 0 ->
             stringResource(R.string.detail_duration_min_sec, parts.minutes.toInt(), parts.seconds.toInt())

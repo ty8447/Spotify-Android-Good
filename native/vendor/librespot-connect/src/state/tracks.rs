@@ -116,7 +116,13 @@ impl<'ct> ConnectState {
 
         if let Some(old_track) = old_track {
             // only add songs from our context to our previous tracks
-            if old_track.is_context() || old_track.is_autoplay() {
+            // SPOTIFYGOOD: not a track the player refused (skipped forward past it): previous
+            // went back to it, it was refused again and skipped forward, to the track previous
+            // was pressed on, so previous never got past it
+            if (old_track.is_context() || old_track.is_autoplay())
+                && !old_track.is_unavailable()
+                && !self.unavailable_uri.contains(&old_track.uri)
+            {
                 self.push_prev(old_track)
             }
         }
@@ -175,11 +181,12 @@ impl<'ct> ConnectState {
         // SPOTIFYGOOD: without a previous track nothing changes, so that the caller can restart
         // the current track. The current track was moved to the next tracks, which left the
         // state without one.
-        if self
-            .prev_tracks()
-            .iter()
-            .all(|t| t.uid.starts_with(IDENTIFIER_DELIMITER))
-        {
+        // SPOTIFYGOOD: tracks the player refused don't count (they are passed over below)
+        if self.prev_tracks().iter().all(|t| {
+            t.uid.starts_with(IDENTIFIER_DELIMITER)
+                || t.is_unavailable()
+                || self.unavailable_uri.contains(&t.uri)
+        }) {
             return Ok(None);
         }
         // SPOTIFYGOOD: another track plays, see place_current_track_when_resolved
@@ -192,7 +199,11 @@ impl<'ct> ConnectState {
         let after_queue = self.queue_end();
 
         if let Some(old_track) = old_track {
-            if old_track.is_context() || old_track.is_autoplay() {
+            // SPOTIFYGOOD: not a refused track (previous pressed while it was being skipped)
+            if (old_track.is_context() || old_track.is_autoplay())
+                && !old_track.is_unavailable()
+                && !self.unavailable_uri.contains(&old_track.uri)
+            {
                 // todo: O(n)
                 self.next_tracks_mut().insert(after_queue, old_track);
             }
@@ -213,7 +224,19 @@ impl<'ct> ConnectState {
         // SPOTIFYGOOD: the dropped end is filled in again later (it used to be lost)
         self.truncate_next_tracks(SPOTIFY_MAX_NEXT_TRACKS_SIZE);
 
-        let new_track = match self.prev_tracks_mut().pop() {
+        // SPOTIFYGOOD: tracks the player refused are passed over (see next_track), a delimiter
+        // behind them goes to the next tracks like the one above
+        let new_track = loop {
+            match self.prev_tracks_mut().pop() {
+                Some(t) if t.is_unavailable() || self.unavailable_uri.contains(&t.uri) => continue,
+                Some(t) if t.uid.starts_with(IDENTIFIER_DELIMITER) => {
+                    self.next_tracks_mut().insert(after_queue, t);
+                    continue;
+                }
+                other => break other,
+            }
+        };
+        let new_track = match new_track {
             None => return Ok(None),
             Some(t) => t,
         };

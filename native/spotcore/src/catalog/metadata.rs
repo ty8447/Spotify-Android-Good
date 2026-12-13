@@ -977,6 +977,21 @@ fn track_playable(msg: &pm::Track, ctx: &Ctx) -> bool {
     msg.alternative.iter().any(|alt| available(&alt.availability, ctx) && allowed(&alt.restriction, ctx))
 }
 
+/// The track that actually plays here for `uri` (Spotify's "playable uri"): itself, or the first
+/// alternative available in the account's country.
+pub(crate) async fn playable_uri(session: &Session, uri: &str) -> Option<String> {
+    let raw = fetch_extended(session, ExtensionKind::TRACK_V4, &[uri.to_string()]).await.ok()?.found.remove(uri)?;
+    let msg = <pm::Track as protobuf::Message>::parse_from_bytes(&raw).ok()?;
+    let ctx = Ctx::new(session);
+    let gid = if available(&msg.availability, &ctx) && allowed(&msg.restriction, &ctx) && (msg.duration() > 0 || msg.alternative.is_empty()) {
+        msg.gid().to_vec()
+    } else {
+        msg.alternative.iter().find(|a| available(&a.availability, &ctx) && allowed(&a.restriction, &ctx)).unwrap_or(&msg).gid().to_vec()
+    };
+    let id = librespot_core::SpotifyId::from_raw(&gid).ok()?.to_base62().ok()?;
+    Some(format!("spotify:track:{id}"))
+}
+
 pub(crate) fn convert_track(msg: &pm::Track, uri: &str, ctx: &Ctx) -> Option<Track> {
     if msg.name().is_empty() && msg.gid().is_empty() {
         return None;
@@ -1023,13 +1038,15 @@ pub(crate) fn convert_episode(msg: &pm::Episode, uri: &str, ctx: &Ctx) -> Option
     if msg.name().is_empty() && msg.gid().is_empty() {
         return None;
     }
-    let images = images(&msg.cover_image.image);
-    let show = msg.show.as_ref().and_then(show_ref).map(|mut s| {
-        if s.images.is_empty() {
-            s.images = images.clone();
+    let show = msg.show.as_ref().and_then(show_ref);
+    // The episode's own cover, else the show's art, so an episode tile (Recents, Home, search,
+    // chapters) always has a thumbnail rather than a blank square.
+    let mut images = images(&msg.cover_image.image);
+    if images.is_empty() {
+        if let Some(s) = &show {
+            images = s.images.clone();
         }
-        s
-    });
+    }
     let playable = !(ctx.filter_explicit && msg.explicit())
         && available(&msg.availability, ctx)
         && allowed(&msg.restriction, ctx);

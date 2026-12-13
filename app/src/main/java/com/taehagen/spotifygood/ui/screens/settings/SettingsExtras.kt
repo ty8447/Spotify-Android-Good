@@ -4,7 +4,6 @@ package com.taehagen.spotifygood.ui.screens.settings
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -25,7 +24,23 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.BookmarkAdded
+import androidx.compose.material.icons.rounded.ChildCare
+import androidx.compose.material.icons.rounded.DoneAll
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.Forum
+import androidx.compose.material.icons.rounded.Notifications
+import androidx.compose.material.icons.rounded.PersonAdd
+import androidx.compose.material3.AlertDialog
+import androidx.compose.ui.graphics.vector.ImageVector
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -94,13 +109,26 @@ internal val SETTINGS_SECTIONS = listOf(
     "h_about" to "About and support",
 )
 
-/** No persistent setting is written for features that are not wired to actual playback/account behavior. */
-internal data class PlannedSetting(val key: String, val title: String, val section: String, val words: String = "")
+/** A switch kept on the Spotify account itself (shared with Spotify's own apps). [on] explains turning it on, when that is confirmed. */
+internal data class AccountSwitch(
+    val key: String, val attribute: String, val title: String, val summary: String, val section: String,
+    val icon: ImageVector, val words: String = "", val on: Triple<String, String, String>? = null,
+)
 
-internal val FUTURE_SETTINGS = listOf(
-    PlannedSetting("kids_taste", "Include kids and family music in taste profile", "h_content_preferences", "recommendations child"),
-    PlannedSetting("message_suggestions", "Message suggestions", "h_privacy_social", "chat suggestions"),
-    PlannedSetting("appear_message_suggestions", "Show up in message suggestions", "h_privacy_social", "discoverable"),
+internal val ACCOUNT_SWITCHES = listOf(
+    AccountSwitch("kids_taste", "kids-family-exclude-enabled", "Include kids and family music in taste profile",
+        "Turning this off keeps kids and family music out of your taste profile, which shapes your recommendations and insights like Wrapped",
+        "h_content_preferences", Icons.Rounded.ChildCare, "recommendations child wrapped"),
+    AccountSwitch("message_suggestions", "campfire-show-suggestions", "Message suggestions",
+        "Suggests people to chat with that you've interacted with on Spotify before", "h_privacy_social", Icons.Rounded.Forum, "chat suggestions",
+        Triple("Turn on message suggestions?", "You'll get recommendations for people to message, based on who you've interacted with on Spotify before.", "Turn on")),
+    AccountSwitch("appear_message_suggestions", "campfire-include-in-suggestions", "Show up in message suggestions",
+        "Suggests you to people you've interacted with on Spotify before", "h_privacy_social", Icons.Rounded.PersonAdd, "discoverable chat",
+        Triple("Show up in others' message suggestions?", "People you've interacted with on Spotify before will be able to send you a message request. If you accept, they can message you more.", "Show up in suggestions")),
+    AccountSwitch("played_receipts", "campfire-played-receipts", "Played receipts",
+        "People can see when you've played a song or episode that was shared", "h_privacy_social", Icons.Rounded.DoneAll, "messages chat"),
+    AccountSwitch("saved_receipts", "campfire-saved-receipts", "Saved receipts",
+        "People can see when you've saved something that was shared", "h_privacy_social", Icons.Rounded.BookmarkAdded, "messages chat"),
 )
 
 internal val PLANNED_PARENT_SECTION: Map<String, String> = mapOf(
@@ -115,20 +143,20 @@ internal val PLANNED_PARENT_SECTION: Map<String, String> = mapOf(
     "h_data_podcasts" to "h_data",
 )
 
-/** Render only real placeholders; the gold label is for development visibility. */
-internal fun LazyListScope.FutureSettingsGroup(section: String, onMessage: (String) -> Unit) {
-    FUTURE_SETTINGS.filter { it.section == section }.forEach { planned ->
-        item(key = planned.key) {
-            val pendingColor = if (isSystemInDarkTheme()) Color(0xFFFFD166) else Color(0xFF8A5800)
-            ListItem(
-                headlineContent = { Text(planned.title) },
-                supportingContent = { Text("Not implemented yet", color = MaterialTheme.colorScheme.onSurfaceVariant) },
-                trailingContent = {
-                    Text("Coming soon", color = pendingColor, fontWeight = FontWeight.SemiBold,
-                        style = MaterialTheme.typography.labelMedium)
-                },
-                leadingContent = { Icon(Icons.Rounded.Info, contentDescription = null, tint = pendingColor) },
-                modifier = Modifier.fillMaxWidth().clickable { onMessage("${planned.title} — coming soon") },
+/** The [ACCOUNT_SWITCHES] of one section, kept on the account. One that was never set there shows Spotify's default: on. */
+internal fun LazyListScope.accountSwitches(section: String, values: Map<String, Boolean>, onSet: (String, Boolean) -> Unit) {
+    ACCOUNT_SWITCHES.filter { it.section == section }.forEach { switch ->
+        item(key = switch.key) {
+            var asking by remember { mutableStateOf(false) }
+            SwitchPref(title = switch.title, summary = switch.summary, icon = switch.icon,
+                checked = values[switch.attribute] ?: true,
+                onCheckedChange = { on -> if (on && switch.on != null) asking = true else onSet(switch.attribute, on) })
+            if (asking && switch.on != null) AlertDialog(
+                onDismissRequest = { asking = false },
+                title = { Text(switch.on.first) },
+                text = { Text(switch.on.second) },
+                confirmButton = { TextButton(onClick = { asking = false; onSet(switch.attribute, true) }) { Text(switch.on.third) } },
+                dismissButton = { TextButton(onClick = { asking = false }) { Text("Not now") } },
             )
         }
     }
@@ -243,48 +271,132 @@ fun PlaylistPrivacySettingsScreen(contentPadding: PaddingValues) {
     }
 }
 
-private val NOTIFICATION_TYPES = listOf(
-    "Music & artists", "Podcasts", "Audiobooks", "Concerts & events", "New releases",
-    "Recommendations", "Messages", "Account & security",
-)
+/** One of Spotify's notification preferences: a group of others, or a switch per channel (null: not offered there). */
+private data class NotificationPref(
+    val key: String, val name: String, val description: String, val push: Boolean?, val email: Boolean?, val items: List<NotificationPref>,
+) {
+    val leaves: List<NotificationPref> get() = if (items.isEmpty()) listOf(this) else items.flatMap { it.leaves }
+
+    /** "Push, Email", "Push" or "Off": what's on anywhere below. */
+    val state: String get() = listOfNotNull(
+        "Push".takeIf { leaves.any { it.push == true } }, "Email".takeIf { leaves.any { it.email == true } },
+    ).joinToString(", ").ifEmpty { "Off" }
+
+    fun with(key: String, channel: String, on: Boolean): NotificationPref =
+        if (this.key == key && items.isEmpty()) copy(push = if (channel == "push") on else push, email = if (channel == "email") on else email)
+        else copy(items = items.map { it.with(key, channel, on) })
+}
+
+private fun JsonObject.toNotificationPref(): NotificationPref {
+    fun text(name: String) = (this[name] as? JsonPrimitive)?.contentOrNull.orEmpty()
+    val channels = this["channels"] as? JsonObject
+    fun channel(name: String) = (channels?.get(name) as? JsonPrimitive)?.booleanOrNull
+    return NotificationPref(text("key"), text("name"), text("description"), channel("push"), channel("email"),
+        (this["items"] as? JsonArray).orEmpty().mapNotNull { (it as? JsonObject)?.toNotificationPref() })
+}
+
+/** The account's notification preferences, shared by the list and each category's page. */
+private object NotificationPrefs {
+    var all by mutableStateOf<List<NotificationPref>?>(null)
+    var error by mutableStateOf<String?>(null)
+
+    suspend fun load(graph: com.taehagen.spotifygood.AppGraph) {
+        runCatching {
+            graph.rpc.callOffMain<JsonElement>("catalog.notifications", buildJsonObject { put("locale", JsonPrimitive(Locale.getDefault().toLanguageTag())) })
+        }.onSuccess { reply ->
+            // One group holding the rest, or the groups themselves.
+            val groups = (reply as? JsonArray)?.mapNotNull { (it as? JsonObject)?.toNotificationPref() } ?: (reply as? JsonObject)?.toNotificationPref()?.items.orEmpty()
+            all = groups
+            error = null
+        }.onFailure { error = it.message?.take(160) ?: "Unable to load notification settings" }
+    }
+
+    suspend fun set(graph: com.taehagen.spotifygood.AppGraph, pref: NotificationPref, channel: String, on: Boolean): String? {
+        all = all?.map { it.with(pref.key, channel, on) }
+        return runCatching {
+            graph.rpc.callOffMain<Boolean>("catalog.setNotification", buildJsonObject {
+                put("key", JsonPrimitive(pref.key)); put("channel", JsonPrimitive(channel)); put("on", JsonPrimitive(on))
+            })
+        }.exceptionOrNull()?.let {
+            all = all?.map { p -> p.with(pref.key, channel, !on) }
+            "Couldn't save: ${it.message?.take(120) ?: "network unavailable"}"
+        }
+    }
+}
 
 @Composable
 fun NotificationSettingsScreen(contentPadding: PaddingValues) {
+    val graph = rememberAppGraph()
     val navigator = LocalAppNavigator.current
-    val pendingColor = if (isSystemInDarkTheme()) Color(0xFFFFD166) else Color(0xFF8A5800)
-    Scaffold(topBar = { TopAppBar(title = { Text("Notifications") }, navigationIcon = {
-        IconButton(onClick = navigator::back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
-    }) }) { inner ->
-        LazyColumn(contentPadding = PaddingValues(top = inner.calculateTopPadding(),
-            bottom = contentPadding.calculateBottomPadding() + inner.calculateBottomPadding())) {
-            item {
-                Text("Delivery preferences are not connected to Spotify yet. Select a category to preview its planned options.",
-                    Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            items(NOTIFICATION_TYPES) { type ->
-                ListItem(headlineContent = { Text(type) }, supportingContent = { Text("Coming soon") },
-                    trailingContent = { Icon(Icons.Rounded.Info, null, tint = pendingColor) },
-                    modifier = Modifier.clickable { navigator.navigate(Route.NotificationCategory(type)) })
+    LaunchedEffect(Unit) { NotificationPrefs.load(graph) }
+    NotificationScaffold("Notifications", contentPadding) {
+        val all = NotificationPrefs.all
+        item {
+            Text("Choose which notifications you get, and how. These are your Spotify account's settings, the same in every Spotify app.",
+                Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        when {
+            NotificationPrefs.error != null && all == null -> item { Text(NotificationPrefs.error.orEmpty(), Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
+            all == null -> item { androidx.compose.material3.LinearProgressIndicator(Modifier.fillMaxWidth().padding(16.dp)) }
+            else -> all.forEach { group ->
+                if (group.items.any { it.items.isNotEmpty() }) {
+                    item(key = "h_${group.key}") { SettingsSubsection(group.name) }
+                    group.items.forEach { item(key = it.key) { NotificationCategoryRow(it) { navigator.navigate(Route.NotificationCategory(it.key)) } } }
+                } else item(key = group.key) { NotificationCategoryRow(group) { navigator.navigate(Route.NotificationCategory(group.key)) } }
             }
         }
     }
 }
 
 @Composable
-fun NotificationCategorySettingsScreen(type: String, contentPadding: PaddingValues) {
+private fun NotificationCategoryRow(pref: NotificationPref, onClick: () -> Unit) {
+    ListItem(
+        headlineContent = { Text(pref.name) },
+        supportingContent = { Text(pref.state) },
+        trailingContent = { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, contentDescription = null) },
+        modifier = Modifier.clickable(onClick = onClick),
+    )
+}
+
+@Composable
+private fun NotificationScaffold(title: String, contentPadding: PaddingValues, content: LazyListScope.() -> Unit) {
     val navigator = LocalAppNavigator.current
-    val pendingColor = if (isSystemInDarkTheme()) Color(0xFFFFD166) else Color(0xFF8A5800)
-    Scaffold(topBar = { TopAppBar(title = { Text(type) }, navigationIcon = {
+    Scaffold(topBar = { TopAppBar(title = { Text(title) }, navigationIcon = {
         IconButton(onClick = navigator::back) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "Back") }
     }) }) { inner ->
-        Column(Modifier.padding(top = inner.calculateTopPadding(), bottom = contentPadding.calculateBottomPadding())) {
-            Text("Coming soon — these options are not currently saved or sent to Spotify.",
-                Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant)
-            listOf("Push notifications", "Email notifications", "Off").forEach { option ->
-                ListItem(headlineContent = { Text(option) },
-                    supportingContent = { Text("Unavailable") },
-                    modifier = Modifier.clickable { navigator.showMessage("$type: $option — coming soon") },
-                    trailingContent = { Icon(Icons.Rounded.Info, null, tint = pendingColor) })
+        LazyColumn(contentPadding = PaddingValues(top = inner.calculateTopPadding(),
+            bottom = contentPadding.calculateBottomPadding() + inner.calculateBottomPadding()), content = content)
+    }
+}
+
+/** One category ([type]: its key): Push and Email for each kind of notification in it. */
+@Composable
+fun NotificationCategorySettingsScreen(type: String, contentPadding: PaddingValues) {
+    val graph = rememberAppGraph()
+    val navigator = LocalAppNavigator.current
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(Unit) { if (NotificationPrefs.all == null) NotificationPrefs.load(graph) }
+    fun find(list: List<NotificationPref>): NotificationPref? = list.firstNotNullOfOrNull { if (it.key == type) it else find(it.items) }
+    val group = NotificationPrefs.all?.let(::find)
+    NotificationScaffold(group?.name ?: "Notifications", contentPadding) {
+        if (group == null) {
+            item { NotificationPrefs.error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) } }
+            return@NotificationScaffold
+        }
+        if (group.description.isNotBlank()) item { Text(group.description, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant) }
+        group.leaves.forEach { pref ->
+            item(key = pref.key) {
+                Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
+                    if (pref.key != group.key) {
+                        Text(pref.name, Modifier.padding(horizontal = 16.dp), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+                        if (pref.description.isNotBlank()) Text(pref.description, Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    listOf(Triple("push", "Push", pref.push), Triple("email", "Email", pref.email)).forEach { (channel, label, on) ->
+                        if (on != null) SwitchPref(title = label, icon = if (channel == "push") Icons.Rounded.Notifications else Icons.Rounded.Email, checked = on,
+                            onCheckedChange = { v -> scope.launch { NotificationPrefs.set(graph, pref, channel, v)?.let(navigator::showMessage) } })
+                    }
+                }
             }
         }
     }

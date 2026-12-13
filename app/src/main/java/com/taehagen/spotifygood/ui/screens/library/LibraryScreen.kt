@@ -122,6 +122,11 @@ import com.taehagen.spotifygood.ui.screens.playlist.rememberReorderState
 import com.taehagen.spotifygood.ui.screens.playlist.reorderHandle
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import com.taehagen.spotifygood.data.settings.PinsLayout
+import com.taehagen.spotifygood.ui.components.rememberAppGraph
 
 @Composable
 fun LibraryScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) {
@@ -148,10 +153,27 @@ fun LibraryScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
         // Matching pins stay pinned at the top.
         shortcuts = fullState.shortcuts.filter { it.id in relevance },
     )
+    // Spotify's "Library layout" sheet: List / Grid, and the Pins section with its own layout.
+    val layoutGraph = rememberAppGraph()
+    val appSettings by layoutGraph.settings.settings.collectAsStateWithLifecycle()
+    val layoutScope = rememberCoroutineScope()
+    var showLayout by remember { mutableStateOf(false) }
+    if (showLayout) LibraryLayoutSheet(
+        view = fullState.view,
+        pinsShelf = appSettings.libraryPinsShelf,
+        pinsLayout = appSettings.libraryPinsLayout,
+        onDismiss = { showLayout = false },
+        onChange = { change -> layoutScope.launch { layoutGraph.settings.update(change) } },
+    )
     if (showTags) LibraryTagsSheet(tagFilter, onDismiss = { showTags = false }) { tagFilter = it; byRelevance = true; showTags = false }
     val navigator = LocalAppNavigator.current
     var showCreate by rememberSaveable { mutableStateOf(false) }
     var reorderingPins by rememberSaveable { mutableStateOf(false) }
+    // The Pins section shows at the library's top level (not in a folder or a search).
+    val pinsSection = appSettings.libraryPinsLayout.takeIf {
+        appSettings.libraryPinsShelf && state.folders.isEmpty() && !state.searchActive &&
+            (state.shortcuts.isNotEmpty() || state.pinned.isNotEmpty())
+    }
     val canReorderPins = state.filter == null && state.folders.isEmpty() &&
         !state.searchActive && !state.showEpisodes && state.shortcuts.size > 1
     LaunchedEffect(canReorderPins) { if (!canReorderPins) reorderingPins = false }
@@ -201,7 +223,7 @@ fun LibraryScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
                 onSort = { byRelevance = false; viewModel.setSort(it) },
                 relevance = if (tagFilter.isEmpty()) null else byRelevance,
                 onRelevance = { byRelevance = true },
-                onToggleView = viewModel::toggleView,
+                onToggleView = { showLayout = true },
                 canReorderPins = canReorderPins,
                 reorderingPins = reorderingPins,
                 onReorderPins = { reorderingPins = !reorderingPins },
@@ -244,6 +266,7 @@ fun LibraryScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
                     onTogglePin = viewModel::togglePin,
                     onUnpin = viewModel::unpin,
                     onPinnedFolder = viewModel::openPinnedFolder,
+                    pins = pinsSection,
                 )
                 else -> LibraryList(
                     state = state,
@@ -256,6 +279,7 @@ fun LibraryScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) 
                     onTogglePin = viewModel::togglePin,
                     onUnpin = viewModel::unpin,
                     onPinnedFolder = viewModel::openPinnedFolder,
+                    pins = pinsSection,
                 )
             }
         }
@@ -478,12 +502,18 @@ private fun LibraryList(
     onTogglePin: (LibraryItem) -> Unit,
     onUnpin: (LibraryPin) -> Unit,
     onPinnedFolder: (LibraryPin) -> Unit,
+    /** The Pins section's layout; null: the section is off (pins on top of the list). */
+    pins: PinsLayout? = null,
 ) {
     val listState = rememberLazyListState()
     ScrollToTopOnChange("${state.folders.lastOrNull()?.id}|${state.filter}") { listState.scrollToItem(0) }
 
     // Before the items: the folder's back row and the pinned rows.
-    val itemsStart = (if (state.folders.isNotEmpty()) 1 else 0) + state.pinned.size + state.shortcuts.size
+    val itemsStart = (if (state.folders.isNotEmpty()) 1 else 0) + when (pins) {
+        null -> state.pinned.size + state.shortcuts.size
+        PinsLayout.LIST -> 1 + state.pinned.size + state.shortcuts.size
+        else -> 2
+    }
     val datePattern = rememberFastScrollDatePattern()
     // Prompted / mixed playlists by URI (pins carry no format).
     val formats = remember(state.tree) {
@@ -504,33 +534,20 @@ private fun LibraryList(
                     }
                 }
             }
-            items(state.shortcuts, key = { "shortcut:${it.kind}:${it.id}" }, contentType = { "shortcut" }) { pin ->
-                val ref = remember(pin) { pin.ref() }
-                if (pin.isLikedSongsPin()) {
-                    PinnedRow(PinnedEntry.LikedSongs(state.likedSongCount, state.likedSongsDownloaded),
-                        onClick = { navigator.navigate(Route.LikedSongs) },
-                        onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) }, pinned = true)
-                } else if (pin.kind == "FOLDER") {
-                    LibraryRowLayout(onClick = { onPinnedFolder(pin) },
-                        onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
-                        leading = { GradientTile(BrowsePalette.folder, Icons.Rounded.Folder, Modifier.size(56.dp), iconSize = 26.dp) },
-                        title = pin.name, subtitle = "Pinned folder", pinned = true)
-                } else if (ref != null) {
-                    MediaRow(ref = ref, onClick = { navigator.open(ref) },
-                        subtitle = typedSubtitle(ref.type, pin.creator, formats[pin.id], me), pinned = true,
-                        badge = formatBadge(formats[pin.id]),
-                        onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) })
-                } else {
-                    // Keep unknown server pin types visible instead of silently losing them.
-                    LibraryRowLayout(onClick = { navigator.openUri(pin.id) },
-                        onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
-                        leading = { GradientTile(BrowsePalette.folder, Icons.AutoMirrored.Rounded.LibraryBooks,
-                            Modifier.size(56.dp), iconSize = 26.dp) },
-                        title = pin.name, subtitle = "Pinned item", pinned = true)
-                }
+            if (pins != null) {
+                item(key = "pins-header", contentType = "pins-header") { PinsHeader() }
             }
-            items(state.pinned, key = { it.key }, contentType = { "pinned" }) { entry ->
-                PinnedRow(entry = entry, onClick = { onPinnedClick(entry, navigator, onOpenEpisodes) })
+            if (pins == null || pins == PinsLayout.LIST) {
+                items(state.shortcuts, key = { "shortcut:${it.kind}:${it.id}" }, contentType = { "shortcut" }) { pin ->
+                    ShortcutRow(pin, state, formats, me, navigator, onPinnedFolder)
+                }
+                items(state.pinned, key = { it.key }, contentType = { "pinned" }) { entry ->
+                    PinnedRow(entry = entry, onClick = { onPinnedClick(entry, navigator, onOpenEpisodes) })
+                }
+            } else {
+                item(key = "pins-shelf", contentType = "pins-shelf") {
+                    PinsShelfRow(state, pins, formats, me, navigator, onPinnedFolder, onOpenEpisodes)
+                }
             }
             items(state.items, key = { it.key }, contentType = { if (it.kind == LibraryItemKind.FOLDER) "folder" else "item" }) { item ->
                 if (item.kind == LibraryItemKind.FOLDER) {
@@ -578,6 +595,7 @@ private fun LibraryGrid(
     onTogglePin: (LibraryItem) -> Unit,
     onUnpin: (LibraryPin) -> Unit,
     onPinnedFolder: (LibraryPin) -> Unit,
+    pins: PinsLayout? = null,
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val horizontal = 16.dp
@@ -586,6 +604,11 @@ private fun LibraryGrid(
         val cell: Dp = (maxWidth - horizontal * 2 - spacing * (columns - 1)) / columns
         val gridState = rememberLazyGridState()
         ScrollToTopOnChange("${state.folders.lastOrNull()?.id}|${state.filter}") { gridState.scrollToItem(0) }
+        // Mixed / prompted playlists: the list view's "∞ Mixed Playlist • owner" on the tiles too.
+        val formats = remember(state.tree) {
+            buildMap { fun walk(l: List<LibraryItem>) { l.forEach { i -> i.format?.let { put(i.id, it) }; walk(i.children) } }; walk(state.tree) }
+        }
+        val me = state.user?.let { it.displayName ?: it.username }
 
         LazyVerticalGrid(
             state = gridState,
@@ -602,33 +625,29 @@ private fun LibraryGrid(
                     }
                 }
             }
-            items(state.shortcuts, key = { "shortcut:${it.kind}:${it.id}" }, contentType = { "shortcut" }) { pin ->
-                Box {
-                    val ref = remember(pin) { pin.ref() }
-                    if (pin.isLikedSongsPin()) {
-                        PinnedGridTile(PinnedEntry.LikedSongs(state.likedSongCount, state.likedSongsDownloaded),
-                            size = cell, onClick = { navigator.navigate(Route.LikedSongs) },
-                            onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) }, pinned = true)
-                    } else if (pin.kind == "FOLDER") {
-                        GridTileLayout(onClick = { onPinnedFolder(pin) },
-                            onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
-                            artwork = { GradientTile(BrowsePalette.folder, Icons.Rounded.Folder,
-                                Modifier.size(cell), shape = RoundedCornerShape(6.dp), iconSize = cell / 3) },
-                            title = pin.name, subtitle = "Pinned folder", pinned = true)
-                    } else if (ref != null) {
-                        MediaCard(ref = ref, onClick = { navigator.open(ref) }, size = cell, pinned = true,
-                            onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) })
-                    } else {
-                        GridTileLayout(onClick = { navigator.openUri(pin.id) },
-                            onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
-                            artwork = { GradientTile(BrowsePalette.folder, Icons.AutoMirrored.Rounded.LibraryBooks,
-                                Modifier.size(cell), shape = RoundedCornerShape(6.dp), iconSize = cell / 3) },
-                            title = pin.name, subtitle = "Pinned item", pinned = true)
+            if (pins != null) {
+                item(key = "pins-header", span = { GridItemSpan(maxLineSpan) }, contentType = "pins-header") { PinsHeader(Modifier.padding(horizontal = 0.dp)) }
+            }
+            when (pins) {
+                null -> {
+                    items(state.shortcuts, key = { "shortcut:${it.kind}:${it.id}" }, contentType = { "shortcut" }) { pin ->
+                        ShortcutTile(pin, state, cell, formats, me, navigator, onPinnedFolder)
+                    }
+                    items(state.pinned, key = { it.key }, contentType = { "pinned" }) { entry ->
+                        PinnedGridTile(entry = entry, size = cell, onClick = { onPinnedClick(entry, navigator, onOpenEpisodes) })
                     }
                 }
-            }
-            items(state.pinned, key = { it.key }, contentType = { "pinned" }) { entry ->
-                PinnedGridTile(entry = entry, size = cell, onClick = { onPinnedClick(entry, navigator, onOpenEpisodes) })
+                PinsLayout.LIST -> {
+                    items(state.shortcuts, key = { "shortcut:${it.kind}:${it.id}" }, span = { GridItemSpan(maxLineSpan) }, contentType = { "shortcut-row" }) { pin ->
+                        ShortcutRow(pin, state, formats, me, navigator, onPinnedFolder)
+                    }
+                    items(state.pinned, key = { it.key }, span = { GridItemSpan(maxLineSpan) }, contentType = { "pinned-row" }) { entry ->
+                        PinnedRow(entry = entry, onClick = { onPinnedClick(entry, navigator, onOpenEpisodes) })
+                    }
+                }
+                else -> item(key = "pins-shelf", span = { GridItemSpan(maxLineSpan) }, contentType = "pins-shelf") {
+                    PinsShelfRow(state, pins, formats, me, navigator, onPinnedFolder, onOpenEpisodes, edge = 0.dp)
+                }
             }
             items(state.items, key = { it.key }, contentType = { if (it.kind == LibraryItemKind.FOLDER) "folder" else "item" }) { item ->
                 if (item.kind == LibraryItemKind.FOLDER) {
@@ -642,6 +661,8 @@ private fun LibraryGrid(
                             onClick = { navigator.openLibraryItem(item) },
                             size = cell,
                             onLongClick = { navigator.showActions(itemPinActions(item, state.user?.username)) },
+                            subtitle = item.format?.let { typedSubtitle(ref.type, item.creator, it, me) },
+                            badge = formatBadge(item.format),
                         )
                         if (item.id in state.downloaded) {
                             Surface(
@@ -665,6 +686,102 @@ private fun LibraryGrid(
 }
 
 private val MIN_GRID_CELL = 104.dp
+
+// ---------------------------------------------------------------------------------------------
+// Pins section (Spotify's "Library layout" › Pins section)
+// ---------------------------------------------------------------------------------------------
+
+@Composable
+private fun PinsHeader(modifier: Modifier = Modifier.padding(horizontal = 16.dp)) {
+    Text("Pins", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold,
+        modifier = modifier.padding(top = 8.dp, bottom = 8.dp))
+}
+
+/** A pinned item as a list row. */
+@Composable
+private fun ShortcutRow(pin: LibraryPin, state: LibraryUiState, formats: Map<String, String>, me: String?,
+    navigator: AppNavigator, onPinnedFolder: (LibraryPin) -> Unit) {
+    val ref = remember(pin) { pin.ref() }
+    if (pin.isLikedSongsPin()) {
+        PinnedRow(PinnedEntry.LikedSongs(state.likedSongCount, state.likedSongsDownloaded),
+            onClick = { navigator.navigate(Route.LikedSongs) },
+            onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) }, pinned = true)
+    } else if (pin.kind == "FOLDER") {
+        LibraryRowLayout(onClick = { onPinnedFolder(pin) },
+            onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
+            leading = { GradientTile(BrowsePalette.folder, Icons.Rounded.Folder, Modifier.size(56.dp), iconSize = 26.dp) },
+            title = pin.name, subtitle = "Pinned folder", pinned = true)
+    } else if (ref != null) {
+        MediaRow(ref = ref, onClick = { navigator.open(ref) },
+            subtitle = typedSubtitle(ref.type, pin.creator, formats[pin.id], me), pinned = true,
+            badge = formatBadge(formats[pin.id]),
+            onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) })
+    } else {
+        // Keep unknown server pin types visible instead of silently losing them.
+        LibraryRowLayout(onClick = { navigator.openUri(pin.id) },
+            onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
+            leading = { GradientTile(BrowsePalette.folder, Icons.AutoMirrored.Rounded.LibraryBooks,
+                Modifier.size(56.dp), iconSize = 26.dp) },
+            title = pin.name, subtitle = "Pinned item", pinned = true)
+    }
+}
+
+/** A pinned item as a tile of [cell] width; [details]: its subtitle line (off in the compact shelf). */
+@Composable
+private fun ShortcutTile(pin: LibraryPin, state: LibraryUiState, cell: Dp, formats: Map<String, String>, me: String?,
+    navigator: AppNavigator, onPinnedFolder: (LibraryPin) -> Unit, details: Boolean = true) {
+    Box {
+        val ref = remember(pin) { pin.ref() }
+        if (pin.isLikedSongsPin()) {
+            PinnedGridTile(PinnedEntry.LikedSongs(state.likedSongCount, state.likedSongsDownloaded),
+                size = cell, onClick = { navigator.navigate(Route.LikedSongs) },
+                onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) }, pinned = true)
+        } else if (pin.kind == "FOLDER") {
+            GridTileLayout(onClick = { onPinnedFolder(pin) },
+                onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
+                artwork = { GradientTile(BrowsePalette.folder, Icons.Rounded.Folder,
+                    Modifier.size(cell), shape = RoundedCornerShape(6.dp), iconSize = cell / 3) },
+                title = pin.name, subtitle = if (details) "Pinned folder" else "", pinned = details)
+        } else if (ref != null) {
+            val format = formats[pin.id]
+            MediaCard(ref = ref, onClick = { navigator.open(ref) }, size = cell, pinned = details,
+                onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
+                subtitle = if (!details) "" else format?.let { typedSubtitle(ref.type, pin.creator, it, me) },
+                badge = formatBadge(format).takeIf { details })
+        } else {
+            GridTileLayout(onClick = { navigator.openUri(pin.id) },
+                onLongClick = { navigator.showActions(pinActions(pin, state.user?.username)) },
+                artwork = { GradientTile(BrowsePalette.folder, Icons.AutoMirrored.Rounded.LibraryBooks,
+                    Modifier.size(cell), shape = RoundedCornerShape(6.dp), iconSize = cell / 3) },
+                title = pin.name, subtitle = if (details) "Pinned item" else "", pinned = details)
+        }
+    }
+}
+
+/**
+ * The Pins shelf: every pinned item as a tile, wrapped onto as many lines as needed so they all
+ * show (Grid: 4 across; Compact: 5 smaller ones, titles only).
+ */
+@Composable
+private fun PinsShelfRow(state: LibraryUiState, layout: PinsLayout, formats: Map<String, String>, me: String?,
+    navigator: AppNavigator, onPinnedFolder: (LibraryPin) -> Unit, onOpenEpisodes: () -> Unit, edge: Dp = 16.dp) {
+    val compact = layout == PinsLayout.COMPACT
+    val columns = if (compact) 5 else 4
+    val gap = if (compact) 8.dp else 12.dp
+    val tiles: List<@Composable (Dp) -> Unit> =
+        state.shortcuts.map { pin -> @Composable { cell: Dp -> ShortcutTile(pin, state, cell, formats, me, navigator, onPinnedFolder, details = !compact) } } +
+            state.pinned.map { entry -> @Composable { cell: Dp -> PinnedGridTile(entry = entry, size = cell, onClick = { onPinnedClick(entry, navigator, onOpenEpisodes) }) } }
+    BoxWithConstraints(Modifier.fillMaxWidth().padding(horizontal = edge).padding(bottom = 12.dp)) {
+        val cell = (maxWidth - gap * (columns - 1)) / columns
+        Column(verticalArrangement = Arrangement.spacedBy(gap)) {
+            tiles.chunked(columns).forEach { line ->
+                Row(horizontalArrangement = Arrangement.spacedBy(gap)) {
+                    line.forEach { tile -> Box(Modifier.width(cell)) { tile(cell) } }
+                }
+            }
+        }
+    }
+}
 
 private fun onPinnedClick(entry: PinnedEntry, navigator: AppNavigator, onOpenEpisodes: () -> Unit) {
     when (entry) {

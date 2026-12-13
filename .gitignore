@@ -21,3 +21,4 @@ build/
 
 # Claude Code agent worktrees
 .claude/
+__pycache__/

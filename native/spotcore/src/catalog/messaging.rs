@@ -5,7 +5,7 @@
 //! only from verified protobuf fields. The response is returned to the signed-in
 //! user; message identifiers and bodies are never written to logs.
 
-use super::http::{self, PROTOBUF};
+use super::http::{self, HttpError, PROTOBUF};
 use ::http::Method;
 use crate::engine;
 use crate::error::{AppError, AppResult};
@@ -14,6 +14,8 @@ use serde::Serialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use super::user;
+
+pub(super) mod merge;
 
 const LATEST_PATH: &str = "/speechless/v1/retrieve/chats-share-set/latest";
 const HISTORY_PATH: &str = "/speechless/v1/retrieve/hierarchy";
@@ -26,6 +28,8 @@ const RECEIPTS_PATH: &str = "/speechless/v1/hierarchy/settings/receipts";
 const DELETE_CHAT_PATH: &str = "/speechless/v1/hierarchy/delete";
 const CREATE_GROUP_PATH: &str = "/speechless/v1/group/create";
 const LEAVE_GROUP_PATH: &str = "/speechless/v1/group/leave";
+/// A created / joined / renamed ... entry, not a message.
+const CHAT_EVENT_LABEL: &str = "Chat event";
 const HISTORY_PAGE_SIZE: u64 = 30;
 const MAX_HISTORY_NODES: usize = 150;
 
@@ -109,6 +113,8 @@ struct ChatParticipant {
 #[serde(rename_all = "camelCase")]
 struct MessageHistory {
     hierarchy_id: String,
+    /// The hierarchies this page was read from: more than one for a merged chat.
+    merged_hierarchy_ids: Vec<String>,
     group_name: Option<String>,
     group_member_count: usize,
     pending_member_count: usize,
@@ -125,6 +131,8 @@ struct MessageHistory {
 #[serde(rename_all = "camelCase")]
 struct HistoryEntry {
     id: String,
+    /// The chat this message is in: reacting to it or deleting it goes there.
+    hierarchy_id: String,
     kind: String,
     sender_username: Option<String>,
     sender_name: Option<String>,
@@ -177,34 +185,36 @@ pub(super) async fn recipient_profiles(args: Value) -> AppResult<Value> {
     to_value(&profiles)
 }
 
-/// Retrieve the history page for one hierarchy. This path is read-only: never
-/// invoke submit/request, receipt, or hierarchy/settings from here.
-pub(super) async fn history(args: Value) -> AppResult<Value> {
-    let id = args.get("hierarchyId").and_then(Value::as_str)
-        .filter(|v| !v.is_empty() && v.len() <= 128 && !v.chars().any(char::is_control))
-        .ok_or_else(|| AppError::unavailable("Missing or invalid conversation identifier"))?;
-    let token = args.get("pageToken").and_then(Value::as_str).unwrap_or("");
-    if token.len() > 2048 || token.chars().any(char::is_control) {
-        return Err(AppError::unavailable("Invalid history pagination token"));
-    }
+/// One page of one hierarchy's nodes, newest first.
+async fn fetch_page(session: &librespot_core::Session, path: &'static str, size: u64, id: &str, token: &str) -> Result<MessageHistory, HttpError> {
     // RetrieveNodeRequest: hierarchyId (1), descending sortOrder (5),
     // optional pageToken (8), pageSize (9). All fields verified in APK model.
     let mut body = Vec::with_capacity(id.len() + token.len() + 16);
     append_pb_string(&mut body, 1, id);
     body.extend_from_slice(&[0x28, 0x02]);
     if !token.is_empty() { append_pb_string(&mut body, 8, token); }
-    body.extend_from_slice(&[0x48, HISTORY_PAGE_SIZE as u8]);
+    body.extend_from_slice(&[0x48, size as u8]);
+    let response = http::spc_post_idempotent(session, path, PROTOBUF, PROTOBUF, &body).await.map_err(|e| {
+        let status = e.status.map(|v| format!("HTTP {v}"))
+            .unwrap_or_else(|| "network or authorization failure".to_owned());
+        HttpError { status: e.status, error: AppError::unavailable(status) }
+    })?;
+    let page = if response.len() > MAX_REPLY_BYTES {
+        Err(AppError::unavailable("response exceeded safe size limit"))
+    } else {
+        decode_history(&response, id)
+    };
+    page.map_err(|error| HttpError { status: None, error })
+}
+
+/// Retrieve a history page of one chat (every hierarchy shown as it, see [`merge`]). This path is read-only: never
+/// invoke submit/request, receipt, or hierarchy/settings from here.
+pub(super) async fn history(args: Value) -> AppResult<Value> {
+    let id = chat_hierarchy_id(&args)?;
+    let token = args.get("pageToken").and_then(Value::as_str).unwrap_or("");
     let session = engine::session()?;
-    let response = http::spc_post_idempotent(&session, HISTORY_PATH, PROTOBUF, PROTOBUF, &body)
-        .await.map_err(|err| {
-            let status = err.status.map(|v| format!("HTTP {v}"))
-                .unwrap_or_else(|| "network or authorization failure".to_string());
-            AppError::unavailable(format!("Conversation history unavailable: {status}"))
-        })?;
-    if response.len() > MAX_REPLY_BYTES {
-        return Err(AppError::unavailable("Conversation history response exceeded safe limit"));
-    }
-    let mut result = decode_history(&response, id)?;
+    let mut result = merge::page(&session, HISTORY_PATH, HISTORY_PAGE_SIZE, id, token).await
+        .map_err(|e| AppError::unavailable(format!("Conversation history unavailable: {}", e.message)))?;
     // Name resolution is limited to users present in the requested conversation.
     let self_username = engine::username().unwrap_or_else(|| session.username());
     let mut names: HashSet<String> = result.participants.iter()
@@ -273,26 +283,9 @@ pub(super) async fn history(args: Value) -> AppResult<Value> {
 pub(super) async fn shares(args: Value) -> AppResult<Value> {
     let id = chat_hierarchy_id(&args)?;
     let token = args.get("pageToken").and_then(Value::as_str).unwrap_or("");
-    if token.len() > 2048 || token.chars().any(char::is_control) {
-        return Err(AppError::unavailable("Invalid shared-content pagination token"));
-    }
-    let mut body = Vec::with_capacity(id.len() + token.len() + 16);
-    append_pb_string(&mut body, 1, id);
-    // RetrieveNodeRequest.sortOrder=5, pageToken=8, pageSize=9.
-    body.extend_from_slice(&[0x28, 0x02]);
-    if !token.is_empty() { append_pb_string(&mut body, 8, token); }
-    body.extend_from_slice(&[0x48, 50]);
     let session = engine::session()?;
-    let response = http::spc_post_idempotent(&session, SHARES_PATH, PROTOBUF, PROTOBUF, &body)
-        .await.map_err(|e| {
-            let status = e.status.map(|s| format!("HTTP {s}"))
-                .unwrap_or_else(|| "network or authorization failure".to_owned());
-            AppError::unavailable(format!("Shares archive unavailable: {status}"))
-        })?;
-    if response.len() > MAX_REPLY_BYTES {
-        return Err(AppError::unavailable("Shares archive response exceeded safe size limit"));
-    }
-    let mut page = decode_history(&response, id)?;
+    let mut page = merge::page(&session, SHARES_PATH, 50, id, token).await
+        .map_err(|e| AppError::unavailable(format!("Shares archive unavailable: {}", e.message)))?;
     page.messages.retain(|m| m.share_uri.is_some());
     let self_username = engine::username().unwrap_or_else(|| session.username());
     let names: HashSet<String> = page.messages.iter().filter_map(|m| m.sender_username.clone())
@@ -1509,6 +1502,7 @@ pub(super) async fn overview() -> AppResult<Value> {
     let mut result = fetch_overview().await?;
     let session = engine::session()?;
     let self_username = engine::username().unwrap_or_else(|| session.username());
+    merge::merge_overview(&mut result, &self_username);
     let usernames: HashSet<String> = result.conversations.iter()
         .flat_map(|c| c.member_usernames.iter())
         .filter(|u| !u.is_empty() && u.as_str() != self_username.as_str())
@@ -1792,7 +1786,7 @@ fn decode_contribution(buf: &[u8]) -> AppResult<(String, Option<String>)> {
                 label = offplatform_share_label(uri.as_deref()).to_owned();
             }
             4 => { expect_bytes(value)?; label = "Chat invitation".to_owned(); }
-            5 => { expect_bytes(value)?; label = "Chat event".to_owned(); }
+            5 => { expect_bytes(value)?; label = CHAT_EVENT_LABEL.to_owned(); }
             6 => {
                 let rich = expect_bytes(value)?;
                 label = match decode_rich_media(rich)?.as_ref().map(|(kind, _)| kind.as_str()) {

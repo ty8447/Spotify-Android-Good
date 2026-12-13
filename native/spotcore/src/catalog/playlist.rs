@@ -383,7 +383,7 @@ pub(crate) async fn headers(session: &Session, uris: &[String], max_fetches: usi
     out
 }
 
-fn forget_header(uri: &str) {
+pub(crate) fn forget_header(uri: &str) {
     HEADERS.lock().pop(uri);
 }
 
@@ -2127,4 +2127,57 @@ mod tests {
         assert_eq!(picture_width("small", "https://i.scdn.co/image/x"), Some(60));
         assert_eq!(picture_width("other", "https://i.scdn.co/image/x"), None);
     }
+}
+
+/// How long the whole playlist plays (every song and episode that can play here, as Spotify's
+/// "45h 15min" counts it), summed from
+/// item metadata (cached after the first look); `None` for a very large playlist or when part of
+/// the metadata is unavailable right now (a wrong total is worse than none).
+pub(crate) async fn total_duration_ms(session: &Session, uri: &str) -> AppResult<Option<u64>> {
+    let p = parse_kind(uri, UriKind::Playlist).ok_or_else(|| AppError::invalid("not a playlist uri"))?;
+    let list = fetch_list(session, &p.id, None).await?;
+    let uris: Vec<String> = list.contents.items.iter().map(item_uri).collect();
+    if uris.len() > 10_000 {
+        return Ok(None);
+    }
+    let tracks: Vec<String> = uris.iter().filter(|u| u.starts_with("spotify:track:")).cloned().collect();
+    let episodes: Vec<String> = uris.iter().filter(|u| u.starts_with("spotify:episode:")).cloned().collect();
+    let mut total = 0u64;
+    // Breakdown for comparing with Spotify's own total (logcat tag spotcore, "playlist duration").
+    let (mut unplayable, mut unplayable_ms, mut dupes, mut dupes_ms, mut episodes_ms) = (0usize, 0u64, 0usize, 0u64, 0u64);
+    let mut seen = std::collections::HashSet::new();
+    for chunk in tracks.chunks(500) {
+        let f = metadata::track_lookup(session, chunk).await?;
+        if !f.failed.is_empty() {
+            return Ok(None);
+        }
+        for t in chunk.iter().filter_map(|u| f.map.get(u)) {
+            if !t.playable {
+                unplayable += 1;
+                unplayable_ms += t.duration_ms;
+                continue;
+            }
+            if !seen.insert(t.uri.clone()) {
+                dupes += 1;
+                dupes_ms += t.duration_ms;
+            }
+            total += t.duration_ms;
+        }
+    }
+    for chunk in episodes.chunks(500) {
+        let f = metadata::episode_lookup(session, chunk).await?;
+        if !f.failed.is_empty() {
+            return Ok(None);
+        }
+        let ms = chunk.iter().filter_map(|u| f.map.get(u)).filter(|e| e.playable).map(|e| e.duration_ms).sum::<u64>();
+        episodes_ms += ms;
+        total += ms;
+    }
+    let min = |ms: u64| ms / 60_000;
+    log::info!(
+        "playlist duration {uri}: items={} tracks={} episodes={} other={} total={}min unplayable={unplayable} ({}min) duplicates={dupes} ({}min) episodes={}min",
+        uris.len(), tracks.len(), episodes.len(), uris.len() - tracks.len() - episodes.len(),
+        min(total), min(unplayable_ms), min(dupes_ms), min(episodes_ms),
+    );
+    Ok(Some(total))
 }

@@ -78,6 +78,12 @@ pub(crate) struct Analysis {
     /// Per phrase, 16 kick steps then 16 hi-hat steps (0–255), base64.
     pub groove: String,
     pub timbre: Vec<f32>,
+    /// The song's sound fingerprint, for telling genres and instrument palettes apart: the mean
+    /// and spread of 12 mel-cepstral coefficients (the spectral envelope's shape: an 808 against a
+    /// guitar against a synth pad), then the peak-to-valley contrast of 7 octave bands (tones
+    /// against noise). Empty in analyses made before it (they're redone in the background).
+    #[serde(default)]
+    pub sound: Vec<f32>,
     pub audio_start_ms: u32,
     pub audio_end_ms: u32,
     /// Per bar, 0–255: the low end (kick and bassline, 40–150 Hz) against the song's loudest bars.
@@ -148,7 +154,11 @@ impl Analysis {
 
     /// The lead (vocal / melody) activity of `bar` (0–1; 0.5 when unknown).
     pub(crate) fn lead_at(&self, bar: usize) -> f32 {
-        self.lead.get(bar).map_or(0.5, |v| f32::from(*v) / 255.0)
+        // Past the last bar: nothing sung (0.5 only when the analysis has no leads at all).
+        if self.lead.is_empty() {
+            return 0.5;
+        }
+        self.lead.get(bar).map_or(0.0, |v| f32::from(*v) / 255.0)
     }
 
     /// The mean texture of `bars` (`None` when unknown).
@@ -194,6 +204,43 @@ impl Analysis {
     }
 
     /// Start of each bar in ms (bar 0 starts at the first downbeat).
+    /// The beats between `from_ms` and `to_ms` on a straight line: their period and how far they
+    /// stray from it (RMS, ms). None: a steady grid, or too few beats to tell.
+    fn fit_beats(&self, from_ms: f64, to_ms: f64) -> Option<(f64, f64)> {
+        if matches!(self.beats, Beats::Grid { .. }) {
+            return None;
+        }
+        let t: Vec<f64> = self.beat_times_ms().into_iter().filter(|x| *x >= from_ms && *x <= to_ms).collect();
+        if t.len() < 8 {
+            return None;
+        }
+        let n = t.len() as f64;
+        let xm = (n - 1.0) / 2.0;
+        let ym = t.iter().sum::<f64>() / n;
+        let sxx: f64 = (0..t.len()).map(|i| (i as f64 - xm).powi(2)).sum();
+        let k = t.iter().enumerate().map(|(i, y)| (i as f64 - xm) * (y - ym)).sum::<f64>() / sxx;
+        let rms = (t.iter().enumerate().map(|(i, y)| (y - (ym + k * (i as f64 - xm))).powi(2)).sum::<f64>() / n).sqrt();
+        Some((k, rms))
+    }
+
+    /// Whether the beats between `from_ms` and `to_ms` keep one tempo (within 20 ms of a straight
+    /// line), as a blend at one speed needs. Most tracked beats do over a few bars; live drums that
+    /// drift don't.
+    pub(crate) fn steady_over(&self, from_ms: f64, to_ms: f64) -> bool {
+        self.steady_within(from_ms, to_ms, 20.0)
+    }
+
+    /// [`Self::steady_over`] within `rms_ms` of a straight line.
+    pub(crate) fn steady_within(&self, from_ms: f64, to_ms: f64, rms_ms: f64) -> bool {
+        self.fit_beats(from_ms, to_ms).is_none_or(|(_, rms)| rms < rms_ms)
+    }
+
+    /// The tempo between `from_ms` and `to_ms`: tracked beats can sit a little off the song's
+    /// overall tempo there, which drifts a long blend apart.
+    pub(crate) fn local_bpm(&self, from_ms: f64, to_ms: f64) -> f32 {
+        self.fit_beats(from_ms, to_ms).filter(|(k, _)| *k > 200.0 && *k < 2000.0).map_or(self.bpm, |(k, _)| (60_000.0 / k) as f32)
+    }
+
     pub(crate) fn bar_times_ms(&self) -> Vec<f64> {
         let beats = self.beat_times_ms();
         beats.iter().skip(self.first_downbeat as usize).step_by(self.meter.max(1) as usize).copied().collect()
@@ -201,6 +248,23 @@ impl Analysis {
 
     pub(crate) fn camelot(&self) -> String {
         camelot(self.key, self.minor)
+    }
+
+    /// The rhythm's subdivision around `bar` (None: no drums to tell): the hats (0 quarter notes,
+    /// 1 eighths, 2 sixteenths) and the kick (log2 of its hits a bar: 2 is four on the floor), from
+    /// the phrase's 16-step pattern. Songs mix well that share it; sixteenths over quarter notes
+    /// clatter.
+    pub(crate) fn pulse_at(&self, bar: usize) -> Option<(f32, f32)> {
+        let i = self.phrases.iter().rposition(|p| p.start_bar as usize <= bar)?;
+        let g = self.groove_of(i)?;
+        let v = self.vibe_over(bar..bar + 4);
+        if v.get(1).zip(v.get(2)).is_some_and(|(k, h)| *k < 0.15 && *h < 0.15) {
+            return None;
+        }
+        // Hits a bar (steps over half the loudest): 4 a beat apart, 8 eighths, 16 sixteenths,
+        // wherever in the beat they fall (offbeat hats count as one a beat).
+        let hits = |steps: &[u8]| steps.iter().filter(|v| **v > 127).count().max(1) as f32;
+        Some(((hits(&g[16..]) / 4.0).log2().clamp(0.0, 2.0), hits(&g[..16]).log2().min(3.0)))
     }
 
     pub(crate) fn groove_of(&self, phrase: usize) -> Option<Vec<u8>> {
@@ -285,6 +349,37 @@ pub(crate) struct Analyzer {
     frames_in: u64,
     pc_of_bin: Vec<i8>,
     band_of_bin: Vec<i8>,
+    /// Mel filters over the chroma transform's bins: first bin and weights.
+    mel: Vec<(usize, Vec<f32>)>,
+    /// MFCC 1..=12 sums and squared sums over frames, and the frame count.
+    mfcc_sum: [f64; 12],
+    mfcc_sq: [f64; 12],
+    mfcc_n: f64,
+    /// Octave bands' bin ranges and their summed contrast.
+    oct: Vec<(usize, usize)>,
+    contrast: [f64; 7],
+}
+
+/// Mel filters (`MELS` of them, 40 Hz to Nyquist) over `bins` FFT bins of `bin_hz` each.
+const MELS: usize = 24;
+
+fn mel_filters(bins: usize, bin_hz: f32) -> Vec<(usize, Vec<f32>)> {
+    let mel = |f: f32| 2595.0 * (1.0 + f / 700.0).log10();
+    let hz = |m: f32| 700.0 * (10f32.powf(m / 2595.0) - 1.0);
+    let (lo, hi) = (mel(40.0), mel(SR / 2.0));
+    let edges: Vec<f32> = (0..MELS + 2).map(|i| hz(lo + (hi - lo) * i as f32 / (MELS + 1) as f32) / bin_hz).collect();
+    (0..MELS)
+        .map(|m| {
+            let (a, c, b) = (edges[m], edges[m + 1], edges[m + 2]);
+            let first = a.ceil() as usize;
+            let last = (b.floor() as usize).min(bins - 1);
+            let w = (first..=last.max(first)).map(|k| {
+                let k = k as f32;
+                if k <= c { (k - a) / (c - a).max(1e-6) } else { (b - k) / (b - c).max(1e-6) }.max(0.0)
+            });
+            (first, w.collect())
+        })
+        .collect()
 }
 
 impl Default for Analyzer {
@@ -325,7 +420,17 @@ impl Analyzer {
                 EDGES.windows(2).position(|w| f >= w[0] && f < w[1]).map_or(-1, |b| b as i8)
             })
             .collect();
+        let oct = [50.0f32, 100.0, 200.0, 400.0, 800.0, 1_600.0, 3_200.0, 5_500.0]
+            .windows(2)
+            .map(|w| ((w[0] / bin_hz) as usize, ((w[1] / bin_hz) as usize).min(CH_N / 2)))
+            .collect();
         Self {
+            mel: mel_filters(CH_N / 2 + 1, bin_hz),
+            mfcc_sum: [0.0; 12],
+            mfcc_sq: [0.0; 12],
+            mfcc_n: 0.0,
+            oct,
+            contrast: [0.0; 7],
             fir,
             hist: vec![0.0; TAPS],
             hist_pos: 0,
@@ -471,6 +576,7 @@ impl Analyzer {
                 }
                 self.centroid += w * (num / den.max(1e-9)) / (CH_N / 2) as f64;
                 self.weight += w;
+                self.sound_frame();
             }
             self.ch_frames.push(frame);
             self.ch_pos += CH_HOP;
@@ -481,6 +587,32 @@ impl Analyzer {
             self.mono.drain(..keep_from);
             self.on_pos -= keep_from;
             self.ch_pos -= keep_from;
+        }
+    }
+
+    /// The sound fingerprint's share of one chroma frame (in `ch_mag`): its MFCCs (log mel
+    /// energies through a DCT) and the contrast of each octave band.
+    fn sound_frame(&mut self) {
+        let mut logs = [0.0f32; MELS];
+        for (i, (first, w)) in self.mel.iter().enumerate() {
+            let e: f32 = w.iter().enumerate().map(|(j, w)| w * self.ch_mag.get(first + j).map_or(0.0, |m| m * m)).sum();
+            logs[i] = (e + 1e-10).ln();
+        }
+        for c in 1..=12 {
+            let v: f32 = logs.iter().enumerate().map(|(i, l)| l * (std::f32::consts::PI * c as f32 * (i as f32 + 0.5) / MELS as f32).cos()).sum::<f32>() / MELS as f32;
+            self.mfcc_sum[c - 1] += f64::from(v);
+            self.mfcc_sq[c - 1] += f64::from(v * v);
+        }
+        self.mfcc_n += 1.0;
+        let mut band = Vec::new();
+        for (i, &(a, b)) in self.oct.iter().enumerate() {
+            band.clear();
+            band.extend_from_slice(&self.ch_mag[a..b.max(a + 1)]);
+            band.sort_by(f32::total_cmp);
+            let q = (band.len() / 5).max(1);
+            let valley = band[..q].iter().sum::<f32>() / q as f32;
+            let peak = band[band.len() - q..].iter().sum::<f32>() / q as f32;
+            self.contrast[i] += f64::from((peak + 1e-6).ln() - (valley + 1e-6).ln());
         }
     }
 
@@ -674,6 +806,10 @@ impl Analyzer {
         let mut timbre: Vec<f32> = self.bands.iter().map(|b| (b / w) as f32).collect();
         timbre.push((self.centroid / w) as f32);
         timbre.push((raw.iter().sum::<f32>() / n as f32 / flux_ref).min(2.0));
+        let fn_ = self.mfcc_n.max(1.0);
+        let mut sound: Vec<f32> = self.mfcc_sum.iter().map(|s| (s / fn_) as f32).collect();
+        sound.extend(self.mfcc_sum.iter().zip(&self.mfcc_sq).map(|(s, q)| ((q / fn_ - (s / fn_).powi(2)).max(0.0).sqrt()) as f32));
+        sound.extend(self.contrast.iter().map(|c| (c / fn_) as f32));
         Some(Analysis {
             v: VERSION,
             duration_ms,
@@ -689,6 +825,7 @@ impl Analyzer {
             phrases,
             groove: base64::engine::general_purpose::STANDARD_NO_PAD.encode(groove),
             timbre,
+            sound,
             audio_start_ms: frame_ms(first as f64) as u32,
             audio_end_ms: (frame_ms(last as f64) as u32).min(duration_ms.max(1)),
             bass,
@@ -1030,6 +1167,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tells_steady_tracked_beats_from_drifting_ones() {
+        let mut a = analyze(&groove(120.0, 30.0, 220.0, 0.8, 0.6, 2.0, 0.0));
+        // 40 beats at 120 BPM, then 40 slowing to about 105.
+        let deltas: Vec<u32> = (0..80).map(|i| if i < 40 { 500 } else { 500 + (i - 40) * 2 }).collect();
+        a.beats = Beats::List(deltas);
+        assert!(a.steady_over(0.0, 19_000.0));
+        assert!((a.local_bpm(0.0, 19_000.0) - 120.0).abs() < 0.5);
+        assert!(!a.steady_over(20_000.0, 45_000.0));
+    }
+
+    #[test]
+    fn tells_quarter_note_hats_from_sixteenths() {
+        let pulse = |hats: f64| {
+            let a = analyze(&groove(124.0, 60.0, 220.0, 0.8, 0.6, hats, 0.0));
+            let body = a.phrases.iter().find(|p| p.kind != PhraseKind::Intro).map_or(8, |p| p.start_bar as usize);
+            a.pulse_at(body).expect("drums").0
+        };
+        let (q, s) = (pulse(1.0), pulse(4.0));
+        assert!(s > q + 0.9, "quarters {q} vs sixteenths {s}");
+    }
+
+    #[test]
     fn tells_a_quiet_groove_from_a_hard_one() {
         let quiet = analyze(&groove(124.0, 60.0, 220.0, 0.35, 0.12, 1.0, 0.0));
         let same = analyze(&groove(124.0, 60.0, 196.0, 0.4, 0.14, 1.0, 0.0));
@@ -1064,6 +1223,12 @@ pub(crate) mod tests {
         let (tp, tm) = (pad.texture_over(8..24).unwrap(), mallet.texture_over(8..24).unwrap());
         assert!(tm[2] > tp[2] + 0.2 && tm[1] < tp[1], "pad {tp:?} mallet {tm:?}");
         assert!(texture_similarity(&tp, &tm) < texture_similarity(&tp, &tp) - 0.25, "{}", texture_similarity(&tp, &tm));
+        // The sound fingerprint: the mallet song sounds further from the pad than the same pad
+        // a couple of semitones up does.
+        let pad2 = analyze(&synth(124.0, 60.0, 247.0));
+        let d = super::super::planner::sound_distance;
+        assert_eq!(pad.sound.len(), 31);
+        assert!(d(&pad, &mallet) > d(&pad, &pad2) + 0.2, "mallet {} pad {}", d(&pad, &mallet), d(&pad, &pad2));
     }
 
     #[test]

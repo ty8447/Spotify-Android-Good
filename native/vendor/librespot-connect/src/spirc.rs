@@ -144,6 +144,9 @@ struct SpircTask {
     // SPOTIFYGOOD: see skip_refused_after_transfer
     /// the current track the player refused while a transfer waited for its context
     skip_after_transfer: Option<String>,
+    // SPOTIFYGOOD: see handle_prev
+    /// the loading track was reached with previous: a refusal of it skips back, not forward
+    skipping_back: bool,
 
     /// when set to true, it will update the volume after [VOLUME_UPDATE_DELAY],
     /// when no other future resolves, otherwise resets the delay
@@ -765,6 +768,7 @@ impl Spirc {
             transfer_state: None,
             // SPOTIFYGOOD: see skip_refused_after_transfer
             skip_after_transfer: None,
+            skipping_back: false,
             update_volume: false,
             update_state: false,
 
@@ -1781,6 +1785,12 @@ impl SpircTask {
             return Ok(());
         }
 
+        // SPOTIFYGOOD: the track reached with previous plays, a later refusal of it (a reopen)
+        // is skipped forward again
+        if matches!(event, PlayerEvent::Playing { .. }) {
+            self.skipping_back = false;
+        }
+
         match event {
             PlayerEvent::EndOfTrack { .. } => {
                 let next_track = self
@@ -1946,6 +1956,11 @@ impl SpircTask {
                 // stayed LoadingPlay on the refused track (a local file, a hidden explicit song).
                 if is_current && self.transfer_state.is_some() {
                     self.skip_after_transfer = Some(track_id.to_uri()?);
+                } else if is_current && self.skipping_back && !transient {
+                    // SPOTIFYGOOD: reached with previous: on to the track before it. Skipping
+                    // forward went back to the track previous was pressed on (from the start),
+                    // so previous never got past a refused track (a shuffled playlist in Auto).
+                    self.skip_back_past_refused()?
                 } else if is_current {
                     self.handle_preload_next_track();
                     self.handle_next(None)?
@@ -3545,13 +3560,31 @@ impl SpircTask {
                 // (prev_track no longer touches the state then); it used to stop playback.
                 None => self.handle_seek(0),
                 // SPOTIFYGOOD: see continues_playing
-                Some(_) => self.load_track(continues_playing(&self.play_status), 0)?,
+                Some(_) => {
+                    self.load_track(continues_playing(&self.play_status), 0)?;
+                    self.skipping_back = true;
+                }
             }
         } else {
             self.handle_seek(0);
         }
 
         Ok(())
+    }
+
+    // SPOTIFYGOOD: see the Unavailable arm of handle_player_event
+    /// The track reached with previous was refused: plays the one before it, or (none left) the
+    /// next playable track, like a refusal reached going forward
+    fn skip_back_past_refused(&mut self) -> Result<(), Error> {
+        let continue_playing = continues_playing(&self.play_status);
+        if self.connect_state.prev_track()?.is_some() {
+            self.load_track(continue_playing, 0)?;
+            self.skipping_back = true;
+            Ok(())
+        } else {
+            self.handle_preload_next_track();
+            self.handle_next(None)
+        }
     }
 
     fn handle_volume_up(&mut self) {
@@ -3666,6 +3699,8 @@ impl SpircTask {
     }
 
     fn load_track(&mut self, start_playing: bool, position_ms: u32) -> Result<(), Error> {
+        // SPOTIFYGOOD: handle_prev sets it again after its load
+        self.skipping_back = false;
         if self.connect_state.current_track(MessageField::is_none) {
             debug!("current track is none, stopping playback");
             self.handle_stop();

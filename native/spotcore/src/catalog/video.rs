@@ -81,6 +81,56 @@ pub(crate) async fn video(args: Value) -> AppResult<Value> {
     }))
 }
 
+/// The thumbnail of a song's music video: the widest image up to 640 px in a
+/// `VideoAssociation{2: images}` (Image{1: file_id (20 bytes), 3: width}), searched a few levels
+/// down since the images may be wrapped in a group.
+fn association_thumb(images: &[u8]) -> Option<String> {
+    fn collect(b: &[u8], depth: u8, out: &mut Vec<(Vec<u8>, u64)>) {
+        let f = fields(b);
+        if let Some(id) = f.iter().find(|x| x.0 == 1 && x.2.len() == 20) {
+            out.push((id.2.to_vec(), f.iter().find(|x| x.0 == 3).map_or(0, |x| x.1)));
+            return;
+        }
+        if depth > 0 {
+            for (_, _, inner) in f {
+                if !inner.is_empty() {
+                    collect(inner, depth - 1, out);
+                }
+            }
+        }
+    }
+    let mut found = Vec::new();
+    collect(images, 2, &mut found);
+    let best = found.iter().filter(|x| x.1 <= 640).max_by_key(|x| x.1).or_else(|| found.iter().min_by_key(|x| x.1))?;
+    super::util::image_from_file_id(&best.0, None, None).map(|i| i.url)
+}
+
+/// `catalog.videoThumbs {uris}` → `{thumbs: {uri: url}}`: the music-video thumbnail of each song
+/// that has a video (one batched lookup), for lists in video mode. Songs without one are left out.
+pub(crate) async fn thumbs(args: Value) -> AppResult<Value> {
+    #[derive(Deserialize)]
+    struct Uris {
+        uris: Vec<String>,
+    }
+    let a: Uris = parse_args(args)?;
+    let uris: Vec<String> = a.uris.into_iter().filter(|u| u.starts_with("spotify:track:")).take(200).collect();
+    if uris.is_empty() {
+        return Ok(json!({ "thumbs": {} }));
+    }
+    let session = engine::session()?;
+    let found = metadata::fetch_extension_raw(&session, VIDEO_ASSOCIATIONS, &uris).await?.found;
+    let mut out = serde_json::Map::new();
+    for (uri, b) in found {
+        let thumb = fields(&b).into_iter().filter(|f| f.0 == 1).find_map(|(_, _, assoc)| {
+            fields(assoc).into_iter().filter(|x| x.0 == 2).find_map(|x| association_thumb(x.2))
+        });
+        if let Some(url) = thumb {
+            out.insert(uri, json!(url));
+        }
+    }
+    Ok(json!({ "thumbs": out }))
+}
+
 /// Extended-metadata `CANVAZ` (1): `Canvaz{1: id, 2: url, 3: file_id, 4: type, 5: entity_uri, ...}`;
 /// type 0 is an image, 1–3 videos (2, 3 looping), 4 a GIF.
 const CANVAZ: i32 = 1;

@@ -734,3 +734,55 @@ mod tests {
         assert_eq!(v["sectionFilters"][0], "GENERIC");
     }
 }
+
+/// Related searches in a searchview `MainViewResponse` (protobuf): every
+/// `RelatedSearchItem{1: suggestion, 2: uri}`, found wherever it sits in the sections (the
+/// suggestion's uri is a `spotify:search:` one), in order and without repeats.
+fn related_searches(b: &[u8], depth: u8, out: &mut Vec<(String, String)>) {
+    use super::showextras::fields;
+    let f = fields(b);
+    let text = |n: u32| f.iter().find(|x| x.0 == n).and_then(|x| std::str::from_utf8(x.2).ok());
+    if let (Some(s), Some(u)) = (text(1), text(2)) {
+        if u.starts_with("spotify:search:") && !s.trim().is_empty() && s.chars().all(|c| !c.is_control()) {
+            if !out.iter().any(|(x, _)| x.eq_ignore_ascii_case(s)) {
+                out.push((s.trim().to_string(), u.to_string()));
+            }
+            return;
+        }
+    }
+    if depth == 0 {
+        return;
+    }
+    for (_, _, inner) in f {
+        if inner.len() > 2 {
+            related_searches(inner, depth - 1, out);
+        }
+    }
+}
+
+/// `catalog.searchSuggestions {query}` → `{suggestions: [{text, uri}]}`: the searches Spotify
+/// suggests under a query's top result (its app's `searchview/v3/search` related searches).
+pub(crate) async fn suggestions(args: Value) -> AppResult<Value> {
+    #[derive(Deserialize)]
+    struct A {
+        query: String,
+    }
+    let a: A = parse_args(args)?;
+    let query = a.query.trim();
+    if query.is_empty() {
+        return Ok(json!({ "suggestions": [] }));
+    }
+    let session = engine::session()?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    let endpoint = format!(
+        "/searchview/v3/search?query={}&locale=en&timestamp={now}&limit=20&query_complete=true&on_demand_sets_enabled=true\
+         &entity_types=track,artist,album,playlist,audio_show,audio_episode,user_profile,genre,audiobook,author",
+        encode_component(query),
+    );
+    let body = http::spc_get_plain(&session, &endpoint, Some("application/protobuf")).await?;
+    let mut found = Vec::new();
+    related_searches(&body, 6, &mut found);
+    found.retain(|(s, _)| !s.eq_ignore_ascii_case(query));
+    log::info!("search suggestions: {}", found.len());
+    Ok(json!({ "suggestions": found.into_iter().take(8).map(|(text, uri)| json!({ "text": text, "uri": uri })).collect::<Vec<_>>() }))
+}

@@ -137,6 +137,17 @@ internal class LibraryTree(context: Context, private val graph: AppGraph) {
         return if (more == null && page == 0) actionRows(listId) + items else items
     }
 
+    /** Whether [contextUri] is what plays now (named by the engine, or the load this phone sent). */
+    private fun isPlayingContext(contextUri: String): Boolean {
+        val s = graph.playback.snapshot.value
+        if (s.status != com.taehagen.spotifygood.model.PlaybackStatus.PLAYING && s.status != com.taehagen.spotifygood.model.PlaybackStatus.LOADING) return false
+        val ctx = s.context?.uri?.takeIf { it.isNotBlank() && !it.startsWith(MediaIds.WEB_API_CONTEXT) }
+            ?: graph.player.requestedContext.value.takeIf { s.source != com.taehagen.spotifygood.model.PlaybackSource.REMOTE }
+            ?: return false
+        fun canon(u: String) = u.split(':').let { p -> if (p.size == 5 && p[1] == "user" && p[3] == "playlist") "spotify:playlist:${p[4]}" else u }
+        return canon(ctx) == canon(contextUri)
+    }
+
     /** The context a list plays as a whole, or null for lists that are not one playable context. */
     private fun listContextUri(listId: String): String? = when {
         listId == LIKED || OfflineLoads.kindOf(listId) == OfflineLoads.ContextKind.LIKED_SONGS -> likedContextUri()
@@ -151,8 +162,9 @@ internal class LibraryTree(context: Context, private val graph: AppGraph) {
      */
     private fun actionRows(listId: String): List<MediaItem> {
         val uri = listContextUri(listId) ?: return emptyList()
-        fun row(@StringRes title: Int, @DrawableRes icon: Int, shuffle: Boolean) = MediaItem.Builder()
-            .setMediaId(uri)
+        val playing = isPlayingContext(uri)
+        fun row(@StringRes title: Int, @DrawableRes icon: Int, shuffle: Boolean, id: String = uri) = MediaItem.Builder()
+            .setMediaId(id)
             .setMediaMetadata(
                 MediaMetadata.Builder()
                     .setTitle(context.getString(title))
@@ -166,7 +178,9 @@ internal class LibraryTree(context: Context, private val graph: AppGraph) {
             .setRequestMetadata(MediaItem.RequestMetadata.Builder().setExtras(ResumeModes.contextLoad(shuffle)).build())
             .build()
         return listOf(
-            row(R.string.playback_play, R.drawable.pb_ic_play, shuffle = false),
+            // While this list plays, Spotify's play button reads pause: so does its row here.
+            if (playing) row(R.string.playback_pause, R.drawable.pb_ic_pause, shuffle = false, id = pauseId(uri))
+            else row(R.string.playback_play, R.drawable.pb_ic_play, shuffle = false),
             row(R.string.playback_shuffle_play, R.drawable.pb_ic_auto_shuffle, shuffle = true),
         )
     }
@@ -1200,6 +1214,17 @@ internal class LibraryTree(context: Context, private val graph: AppGraph) {
         const val DOWNLOADS = "tab:downloads"
         const val BROWSE = "tab:browse"
         const val LIKED = "library:liked"
+        /** Media id of a list's "Pause" row (it plays now): pauses instead of loading. */
+        private const val PAUSE_PREFIX = "aa:pause|"
+        fun pauseId(contextUri: String) = PAUSE_PREFIX + contextUri
+        fun isPauseId(mediaId: String) = mediaId.startsWith(PAUSE_PREFIX)
+        /** The browse lists whose Play / Pause row shows [contextUri] (a playlist, or Liked Songs). */
+        fun listIdsOf(contextUri: String?): List<String> = when {
+            contextUri == null -> emptyList()
+            contextUri.endsWith(":collection") -> listOf(LIKED)
+            contextUri.startsWith("spotify:playlist:") -> listOf(contextUri)
+            else -> contextUri.split(':').let { p -> if (p.size == 5 && p[3] == "playlist") listOf("spotify:playlist:${p[4]}") else emptyList() }
+        }
         const val PLAYLISTS = "library:playlists"
         /** The "Add to playlist" picker node (Android Auto); its children add the current track. */
         const val ADD_TO_PLAYLIST = "aa:add-to-playlist"

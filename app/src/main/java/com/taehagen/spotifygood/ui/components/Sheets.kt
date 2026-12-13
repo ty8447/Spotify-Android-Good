@@ -41,6 +41,7 @@ import androidx.compose.material.icons.automirrored.rounded.PlaylistAdd
 import androidx.compose.material.icons.automirrored.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Album
+import androidx.compose.material.icons.rounded.AllInclusive
 import androidx.compose.material.icons.rounded.CheckCircleOutline
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
@@ -63,6 +64,9 @@ import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.RemoveCircleOutline
+import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.OndemandVideo
 import androidx.compose.material.icons.rounded.RemoveDone
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -550,6 +554,10 @@ private fun PlaylistActions(t: MediaActionTarget.PlaylistTarget, s: ActionScope,
     if (t.isOwned || following == true) {
         SheetAction(Icons.Rounded.Folder, "Move to folder") { s.setPage(SheetPage.MoveToFolder(playlist.uri)) }
     }
+    VideoSwitchAction(s)
+    // Every playlist can be mixed (Liked Songs isn't a playlist and never gets here).
+    if (playlist.uri.startsWith("spotify:playlist:")) PlaylistMixAction(playlist.uri, s)
+    TasteProfileAction(playlist.uri, s)
     StartJamAction(playlist.uri, s)
     CollectionDownloadAction(downloaded, s) {
         CollectionRef(playlist.uri, CollectionType.PLAYLIST, playlist.name, playlist.images.best(300))
@@ -653,6 +661,76 @@ private fun PlaylistPrivacyActions(uri: String, s: ActionScope) {
         s.dismiss()
         s.runner.launch(if (current.collaborative) R.string.shell_msg_playlist_not_collaborative else R.string.shell_msg_playlist_collaborative) {
             s.graph.playlists.setCollaborative(uri, !current.collaborative)
+        }
+    }
+}
+
+@kotlinx.serialization.Serializable
+private data class MixInfo(val mixed: Boolean = false)
+
+/**
+ * "Mix" for a playlist (Spotify's smooth transitions between songs). Reads the current
+ * state, then toggles it; when the playlist is the one playing, the mixer picks the change up
+ * (or drops its transitions) right away. Hidden until the state is known.
+ */
+@Composable
+private fun PlaylistMixAction(uri: String, s: ActionScope) {
+    var mixed by remember(uri) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(uri) {
+        mixed = runCatching { s.graph.rpc.callOffMain<MixInfo>("playlist.mixInfo", rpcArgs { put("uri", uri) }).mixed }.getOrNull()
+    }
+    val on = mixed ?: return
+    SheetAction(Icons.Rounded.AllInclusive, if (on) "Turn off mix" else "Mix (smooth transitions)") {
+        s.dismiss()
+        s.runner.launch {
+            s.graph.rpc.callRaw("playlist.setMixed", rpcArgs { put("uri", uri); put("on", !on) })
+            // Switched while this playlist plays here: the mixer takes its transitions up or drops them.
+            if (s.graph.events.playback.value.context?.uri == uri) {
+                s.graph.rpc.fire("dj.context", rpcArgs { put("uri", uri) })
+            }
+        }
+    }
+}
+
+/** Spotify's "Switch to video" / "Switch to audio": songs with a music video play it (app-wide). */
+@Composable
+private fun VideoSwitchAction(s: ActionScope) {
+    val v = com.taehagen.spotifygood.ui.screens.video.NowPlayingVideo
+    val on by v.enabled.collectAsStateWithLifecycle()
+    SheetAction(
+        if (on) Icons.Rounded.MusicNote else Icons.Rounded.OndemandVideo,
+        if (on) "Switch to audio" else "Switch to video",
+    ) {
+        s.dismiss()
+        v.set(v.enabled, "videoOn", !on)
+    }
+}
+
+@kotlinx.serialization.Serializable
+private data class TasteInfo(val excluded: Boolean = false)
+
+/**
+ * "Exclude from your taste profile" (or include it again): plays of this playlist barely count
+ * toward recommendations. Hidden until the current state is known.
+ */
+@Composable
+private fun TasteProfileAction(uri: String, s: ActionScope) {
+    var excluded by remember(uri) { mutableStateOf<Boolean?>(null) }
+    LaunchedEffect(uri) {
+        excluded = runCatching { s.graph.rpc.callOffMain<TasteInfo>("library.tasteExcluded", rpcArgs { put("uri", uri) }).excluded }.getOrNull()
+    }
+    val ex = excluded ?: return
+    SheetAction(
+        if (ex) Icons.Rounded.AddCircleOutline else Icons.Rounded.RemoveCircleOutline,
+        if (ex) "Include in your taste profile" else "Exclude from your taste profile",
+    ) {
+        s.dismiss()
+        s.runner.launch {
+            s.graph.rpc.callRaw("library.setTasteExcluded", rpcArgs { put("uri", uri); put("excluded", !ex) })
+            s.navigator?.showMessage(
+                if (ex) "Listening to this playlist will impact your taste profile and recommendations."
+                else "Listening to this playlist will have less impact on your taste profile and recommendations.",
+            )
         }
     }
 }
@@ -1097,9 +1175,18 @@ fun AddToPlaylistSheet(uris: List<String>, onDismiss: () -> Unit, excludeUri: St
                         Spacer(Modifier.width(16.dp))
                         Column(Modifier.weight(1f)) {
                             Text(entry.entry.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            entry.entry.owner?.let { owner ->
+                            // Spotify's "∞ Mixed playlist • owner" for a mixed one.
+                            val mixed = entry.entry.format?.contains("mixed") == true
+                            val ownerName = entry.entry.owner?.let { it.displayName ?: it.username }
+                            if (mixed || ownerName != null) Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (mixed) Icon(
+                                    Icons.Rounded.AllInclusive,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(14.dp).padding(end = 2.dp),
+                                )
                                 Text(
-                                    text = owner.displayName ?: owner.username,
+                                    text = listOfNotNull("Mixed playlist".takeIf { mixed }, ownerName).joinToString(" • "),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,

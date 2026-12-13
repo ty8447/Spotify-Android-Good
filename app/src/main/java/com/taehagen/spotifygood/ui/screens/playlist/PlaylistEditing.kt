@@ -24,6 +24,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AddCircleOutline
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -262,6 +263,10 @@ internal fun EditableRow(
     onRemove: () -> Unit,
     onMove: (from: Int, to: Int) -> Unit,
     modifier: Modifier = Modifier,
+    /** A mixed playlist: the song's bpm, key and length. */
+    trailing: (@Composable () -> Unit)? = null,
+    /** A mixed playlist: the transition into the next song. */
+    below: (@Composable () -> Unit)? = null,
 ) {
     val item = row.row.item
     // A placeholder (metadata failed) has no name; it can still be removed or moved.
@@ -270,7 +275,8 @@ internal fun EditableRow(
     val moveUp = stringResource(R.string.detail_move_up)
     val moveDown = stringResource(R.string.detail_move_down)
     val reorderLabel = stringResource(R.string.detail_reorder, title)
-    Row(modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+    Column(modifier.fillMaxWidth()) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onRemove) {
             Icon(
                 Icons.Rounded.RemoveCircleOutline,
@@ -283,16 +289,19 @@ internal fun EditableRow(
             val episode = item.episode
             when {
                 // Edit mode: rows move and go, they don't queue.
-                track != null -> TrackRow(track = track, onClick = {}, showArtwork = false, swipeToQueue = false)
+                track != null -> TrackRow(track = track, onClick = {}, showArtwork = trailing != null, swipeToQueue = false, trailing = trailing)
                 episode != null -> EpisodeRow(episode = episode, onClick = {}, swipeToQueue = false)
                 else -> Spacer(Modifier.height(56.dp))
             }
         }
-        IconButton(onClick = { onMove(index, index - 1) }, enabled = index > 0) {
-            Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = moveUp)
-        }
-        IconButton(onClick = { onMove(index, index + 1) }, enabled = index < count - 1) {
-            Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = moveDown)
+        // Spotify's mixed playlists keep the row to the drag handle (room for bpm and key).
+        if (trailing == null) {
+            IconButton(onClick = { onMove(index, index - 1) }, enabled = index > 0) {
+                Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = moveUp)
+            }
+            IconButton(onClick = { onMove(index, index + 1) }, enabled = index < count - 1) {
+                Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = moveDown)
+            }
         }
         Box(
             Modifier
@@ -310,6 +319,8 @@ internal fun EditableRow(
             Icon(Icons.Rounded.DragHandle, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
+    below?.invoke()
+    }
 }
 
 /** Edit mode actions shown instead of the header action row. */
@@ -325,6 +336,8 @@ internal fun EditToolbar(
     collaborative: Boolean = false,
     onSetPublic: (Boolean) -> Unit = {},
     onSetCollaborative: (Boolean) -> Unit = {},
+    /** A mixed playlist: Spotify's Smart Reorder (by bpm and key). */
+    onSmartReorder: (() -> Unit)? = null,
 ) {
     FlowRow(
         modifier = modifier
@@ -336,6 +349,13 @@ internal fun EditToolbar(
             Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.detail_add_songs))
+        }
+        if (onSmartReorder != null) {
+            OutlinedButton(onClick = onSmartReorder) {
+                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Smart Reorder")
+            }
         }
         if (isOwned) {
             OutlinedButton(onClick = onEditDetails) {

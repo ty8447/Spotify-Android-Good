@@ -106,7 +106,10 @@ internal object PlayerErrors {
             accountErrorCode == NativeErrorCode.PLAYBACK_REFUSED &&
                 snapshot.source == PlaybackSource.LOCAL && snapshot.lastError != null ->
                 of(PlaybackErrorKind.PLAYBACK_REFUSED)
-            failure != null -> of(failure.kind, failure.message)
+            // "That isn't available right now" is not shown as the player's error: Android Auto would
+            // put it over Now Playing with only a back button, where it should simply return to
+            // browsing to pick something again (the app itself still shows the message).
+            failure != null && failure.kind != PlaybackErrorKind.UNAVAILABLE -> of(failure.kind, failure.message)
             else -> null
         }
     }

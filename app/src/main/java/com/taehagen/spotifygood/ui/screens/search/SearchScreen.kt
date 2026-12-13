@@ -3,6 +3,8 @@ package com.taehagen.spotifygood.ui.screens.search
 import androidx.compose.foundation.background
 import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
+import com.taehagen.spotifygood.data.callOffMain
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -173,6 +175,10 @@ fun SearchScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) {
                     onRetry = viewModel::retry,
                     onSeeAll = { type -> navigator.navigate(Route.SearchResults(state.query, type.wire)) },
                     onDrag = hideKeyboard,
+                    onSuggestion = { text ->
+                        hideKeyboard()
+                        viewModel.runQuery(text, SearchFilter.TOP)
+                    },
                 )
                 else -> TypedResults(
                     state = state,
@@ -278,6 +284,7 @@ private fun TopResults(
     onRetry: () -> Unit,
     onSeeAll: (SearchType) -> Unit,
     onDrag: () -> Unit,
+    onSuggestion: (String) -> Unit,
 ) {
     when (val top = state.top) {
         TopResultsState.Idle, TopResultsState.Loading -> LoadingState()
@@ -333,6 +340,10 @@ private fun TopResults(
                                 )
                             }
                         }
+                    }
+                    // Spotify's suggested searches, right under the top result.
+                    item(key = "suggestions", contentType = "suggestions") {
+                        SuggestedSearches(top.query, onSuggestion)
                     }
                     if (sections.songs.isNotEmpty()) {
                         item(key = "songsHeader", contentType = "header") {
@@ -519,6 +530,45 @@ fun SearchResultsScreen(query: String, type: String, contentPadding: PaddingValu
                     onLoadMore = viewModel::loadMore,
                     onRetry = viewModel::retry,
                     emptyContent = { NoResults(query, viewModel::retry) },
+                )
+            }
+        }
+    }
+}
+
+@kotlinx.serialization.Serializable
+private data class SearchSuggestion(val text: String = "", val uri: String = "")
+
+@kotlinx.serialization.Serializable
+private data class SearchSuggestions(val suggestions: List<SearchSuggestion> = emptyList())
+
+/** "Suggested searches" for [query] as Spotify lists them; tapping one searches it. Hidden while none. */
+@Composable
+private fun SuggestedSearches(query: String, onSearch: (String) -> Unit) {
+    val graph = com.taehagen.spotifygood.ui.components.rememberAppGraph()
+    var found by remember(query) { mutableStateOf<List<SearchSuggestion>>(emptyList()) }
+    LaunchedEffect(query) {
+        found = runCatching {
+            graph.rpc.callOffMain<SearchSuggestions>(
+                "catalog.searchSuggestions",
+                kotlinx.serialization.json.buildJsonObject { put("query", kotlinx.serialization.json.JsonPrimitive(query)) },
+            ).suggestions
+        }.getOrDefault(emptyList()).filter { it.text.isNotBlank() }
+    }
+    if (found.isEmpty()) return
+    Column(Modifier.padding(top = 12.dp)) {
+        SectionHeader(title = "Suggested searches", modifier = Modifier.padding(horizontal = 16.dp))
+        androidx.compose.foundation.lazy.LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(top = 4.dp),
+        ) {
+            items(found.size) { i ->
+                val s = found[i]
+                androidx.compose.material3.SuggestionChip(
+                    onClick = { onSearch(s.text) },
+                    icon = { androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Rounded.Search, null, Modifier.size(16.dp)) },
+                    label = { Text(s.text) },
                 )
             }
         }

@@ -27,7 +27,9 @@ import com.taehagen.spotifygood.data.ResponseCache
 import com.taehagen.spotifygood.data.SearchRepository
 import com.taehagen.spotifygood.data.StoredPosition
 import com.taehagen.spotifygood.data.db.AppDatabase
+import com.taehagen.spotifygood.data.settings.AccountSettingsSync
 import com.taehagen.spotifygood.data.settings.SettingsRepository
+import com.taehagen.spotifygood.ui.screens.settings.invalidatePlayableCatalog
 import com.taehagen.spotifygood.download.DownloadManager
 import com.taehagen.spotifygood.engine.SpotifyEngine
 import com.taehagen.spotifygood.engine.WipeStep
@@ -94,6 +96,15 @@ class AppGraph(val app: Application) {
     val settings: SettingsRepository by lazy { SettingsRepository(app, appScope) }
     val credentialStore: CredentialStore by lazy { CredentialStore(app) }
 
+    /** The settings kept on the Spotify account; follows it once the engine runs. */
+    val accountSettings: AccountSettingsSync by lazy {
+        AccountSettingsSync(app, appScope, rpc, settings, online = { engine.isOnline.value }) { hide ->
+            settings.update { it.copy(hideExplicit = hide) }
+            engine.awaitSettingsApplied(EXPLICIT_APPLY_TIMEOUT_MS) { it.filterExplicit == hide }
+            invalidatePlayableCatalog(responseCache)
+        }
+    }
+
     private val engineLazy = lazy {
         SpotifyEngine(
             app, appScope, rpc, events, settings, credentialStore, audioSink,
@@ -102,6 +113,10 @@ class AppGraph(val app: Application) {
             engine.setOfflineIndexProvider { downloads.offlineRecords() }
             // Library changes made elsewhere come from the running engine: followed from its start.
             appScope.launch { libraryPushes }
+            appScope.launch {
+                engine.awaitReady()
+                accountSettings.start(engine.isOnline, appForeground)
+            }
             // The output switcher's route provider follows the login (once the credentials are read).
             appScope.launch {
                 engine.awaitReady()
@@ -328,7 +343,7 @@ class AppGraph(val app: Application) {
         val steps = accountDataSteps() + listOf(
             WipeStep("event replays") { events.resetAccountReplays() },
             // The previous account's parental filter (the new account's arrives with its session).
-            WipeStep("account explicit filter") { settings.update { it.copy(accountExplicitFilter = false) } },
+            WipeStep("account explicit filter") { settings.update { it.copy(accountExplicitFilter = false, accountSwitches = emptyMap(), accountSwitchesPending = emptySet()) } },
         )
         runWipeSteps(steps) { step, t -> Log.e(TAG, "Account change: ${step.name} failed", t) }
     }
@@ -355,5 +370,6 @@ class AppGraph(val app: Application) {
 
     private companion object {
         const val TAG = "AppGraph"
+        const val EXPLICIT_APPLY_TIMEOUT_MS = 15_000L
     }
 }

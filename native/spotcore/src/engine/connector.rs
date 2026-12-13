@@ -219,16 +219,19 @@ async fn stop_spirc(session: &Session, spirc: &Arc<Spirc>, mut task: JoinHandle<
 }
 
 /// Whether a teardown hands downloaded playback to the OfflineController (see
-/// [`keep_playing_offline`]): only without a network. A session that dies while the network is up
-/// reconnects within seconds and is restored through Spirc (full context, Connect state).
-fn hands_off(restore: bool, network_available: bool) -> bool {
-    restore && !network_available
+/// [`keep_playing_offline`]): whenever it is restored afterwards. With the network up (a session
+/// rebuilt while driving: a cell change, the access point closing the connection) it was frozen
+/// and restored through Spirc instead, and a downloaded song stopped for the 3 to 7 s of the
+/// reconnect; now it plays on, and Spirc takes it back at the next track change once the session
+/// is back (`Adoption::rejoin`). A streamed song that isn't all in the Player is still frozen.
+fn hands_off(restore: bool) -> bool {
+    restore
 }
 
-/// No network: this device's downloaded playback goes on in the OfflineController instead of
-/// being frozen for the reconnect (decided before anything pauses the Player).
+/// This device's downloaded playback goes on in the OfflineController instead of being frozen
+/// for the reconnect (decided before anything pauses the Player); see [`hands_off`].
 fn keep_playing_offline(live: &Live, restore: bool) -> bool {
-    hands_off(restore, state::network_available()) && connect::hand_off_to_offline(live.generation)
+    hands_off(restore) && connect::hand_off_to_offline(live.generation, state::network_available())
 }
 
 /// Shuts a live connection down. `restore`: remember the local playback for after the
@@ -291,12 +294,11 @@ mod tests {
     use librespot_core::{Error, SessionConfig};
 
     #[test]
-    fn downloads_are_handed_offline_only_without_a_network() {
-        assert!(hands_off(true, false));
-        // the session died with the network up: frozen and restored through Spirc
-        assert!(!hands_off(true, true));
+    fn downloads_play_on_through_a_reconnect() {
+        // without a network, and with it up (Spirc takes it back at the next track change)
+        assert!(hands_off(true));
         // no restore (stop, logout): nothing is kept (offline mode hands off on its own)
-        assert!(!hands_off(false, false));
+        assert!(!hands_off(false));
     }
 
     #[tokio::test]

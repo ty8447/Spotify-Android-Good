@@ -159,6 +159,24 @@ class PlayerController internal constructor(
     /** Human-readable errors for snackbars. */
     val errors: SharedFlow<String> = _errors.asSharedFlow()
 
+    private val _radioOpened = MutableSharedFlow<String>(extraBufferCapacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /**
+     * The playlist a radio started in the app ([startRadio]) resolved to, so the UI opens its page
+     * the way Spotify does. Only playlist stations are emitted (a bare track list has no page).
+     */
+    val radioOpened: SharedFlow<String> = _radioOpened.asSharedFlow()
+
+    private val _requestedContext = MutableStateFlow<String?>(null)
+
+    /**
+     * The context of the last load sent from this phone (the app, Android Auto, the notification),
+     * null for a plain track list. Pages use it when the engine reports no named context (a
+     * downloaded or sorted playlist plays as a track list, "spotify:web-api"), so the playlist
+     * Android Auto started still shows its pause button.
+     */
+    val requestedContext: StateFlow<String?> = _requestedContext.asStateFlow()
+
     private val _failure = MutableStateFlow<PlaybackFailure?>(null)
 
     /**
@@ -441,6 +459,7 @@ class PlayerController internal constructor(
                 radio.trackUris.isNotEmpty() -> PlayRequest(trackUris = radio.trackUris)
                 else -> throw NativeException(NativeErrorInfo(NativeErrorCode.NOT_FOUND, "Radio station is empty"))
             }
+            radio.contextUri?.takeIf { it.startsWith("spotify:playlist:") }?.let { _radioOpened.tryEmit(it) }
             load(radioModes(keepingModes(request)), toPendingTarget = true)
         }
     }
@@ -748,6 +767,7 @@ class PlayerController internal constructor(
     private suspend fun load(request: PlayRequest, toPendingTarget: Boolean) {
         val prepared = prepare(withLoadableContext(keepingModes(request)))
         val target = if (toPendingTarget) pendingTargetFor(prepared, prepared.request.play) else null
+        _requestedContext.value = prepared.request.contextUri
         call("player.load", loadArgs(prepared.request, deviceId = target))
     }
 
@@ -763,6 +783,7 @@ class PlayerController internal constructor(
         }
         if (command.superseded) throw SupersededException("a newer selection was made")
         val target = if (command.toPendingTarget) pendingTargetFor(prepared, play) else null
+        _requestedContext.value = prepared.request.contextUri
         call("player.load", loadArgs(prepared.request.copy(play = play), deviceId = target, local = command.onThisPhone))
     }
 
@@ -1156,7 +1177,10 @@ class PlayerController internal constructor(
          * * NOT_ACTIVE_DEVICE — no Connect device is active (fresh session, last device gone);
          * * NOT_CONNECTED — no session (it did not come up in time, or no network: the load then
          *   plays the session's downloads);
-         * * UNAVAILABLE while the session is still connecting.
+         * * UNAVAILABLE online or while the session is still connecting: after a long pause (a call)
+         *   the app may have been closed and its Connect state is gone, so "play" from Android Auto
+         *   or the notification finds nothing; the last session is loaded instead (offline it means
+         *   "not downloaded", which stays an error).
          *
          * Never while [remote] playback is mirrored: losing the connection to that device is not
          * "nothing playing", and must not start audio on this phone.
@@ -1164,7 +1188,7 @@ class PlayerController internal constructor(
         fun shouldResumeLast(code: String, remote: Boolean, reach: EngineReach?): Boolean = when (code) {
             NativeErrorCode.NOT_ACTIVE_DEVICE -> true
             NativeErrorCode.NOT_CONNECTED -> !remote
-            NativeErrorCode.UNAVAILABLE -> !remote && reach == EngineReach.CONNECTING
+            NativeErrorCode.UNAVAILABLE -> !remote && reach != EngineReach.OFFLINE
             else -> false
         }
 
