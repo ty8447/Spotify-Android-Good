@@ -16,7 +16,8 @@ import kotlinx.coroutines.flow.transformLatest
  * lands after the clear that follows it). The stored session is the account's last session as
  * this phone saw it, like Spotify resumes it:
  * * the session playing or loaded here, or on the remote device this phone mirrors, on every
- *   relevant change — track, status, position, modes — and every `intervalMs` while it plays.
+ *   relevant change — track, its title and cover (they can arrive after the track itself, and a
+ *   session stored without them has nothing to show), status, position, modes — and every `intervalMs` while it plays.
  *   After a transfer to a speaker it follows the speaker, so when that device goes away (switched
  *   off: nothing is active any more) Play here continues what it played, not what played here
  *   before the transfer;
@@ -86,6 +87,8 @@ internal object ResumeSaver {
         if (a == null || b == null) return a == null && b == null
         return a.track?.uri == b.track?.uri && a.track?.provider == b.track?.provider &&
             a.context?.uri == b.context?.uri && a.status == b.status && a.positionMs == b.positionMs &&
-            a.shuffle == b.shuffle && a.smartShuffle == b.smartShuffle && a.repeat == b.repeat
+            a.shuffle == b.shuffle && a.smartShuffle == b.smartShuffle && a.repeat == b.repeat &&
+            a.track?.name == b.track?.name && a.track?.artistLine == b.track?.artistLine &&
+            a.track?.imageUrl == b.track?.imageUrl
     }
 }

@@ -10,10 +10,13 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.taehagen.spotifygood.model.Episode
 import com.taehagen.spotifygood.model.PlaybackSnapshot
 import com.taehagen.spotifygood.model.PlaybackTrack
 import com.taehagen.spotifygood.model.RepeatMode
+import com.taehagen.spotifygood.model.Track
 import com.taehagen.spotifygood.model.TrackProvider
+import com.taehagen.spotifygood.model.best
 import kotlinx.coroutines.flow.first
 import java.io.IOException
 
@@ -68,6 +71,24 @@ data class ResumeState(
      */
     private val resumeContext: String?
         get() = if (trackList != null) null else contextUri?.takeIf { it != trackUri && MediaIds.isResolvableContext(it) }
+
+    /** This session with [track]'s title, artists and cover (it was stored without them). */
+    fun withDetails(track: Track): ResumeState = copy(
+        title = track.name,
+        artist = track.artists.joinToString { it.name }.takeIf { it.isNotBlank() },
+        album = track.album?.name,
+        artworkUrl = track.album?.images?.best(300),
+        durationMs = durationMs ?: track.durationMs.takeIf { it > 0 },
+    )
+
+    /** Like the other one, for an episode. */
+    fun withDetails(episode: Episode): ResumeState = copy(
+        title = episode.name,
+        artist = episode.show?.name?.takeIf { it.isNotBlank() },
+        album = episode.show?.name,
+        artworkUrl = episode.images.best(300) ?: episode.show?.images?.best(300),
+        durationMs = durationMs ?: episode.durationMs.takeIf { it > 0 },
+    )
 
     /** Media id understood by the session player (see [MediaIds]). */
     val mediaId: String
@@ -297,17 +318,15 @@ class ResumeStore internal constructor(private val store: DataStore<Preferences>
         null
     }
 
+    /** Stores [state]; without a title, the details already stored for the same track are kept. */
     suspend fun save(state: ResumeState) {
         try {
             store.edit { p ->
+                val keepDetails = state.title == null && p[TRACK] == state.trackUri
                 p.setOrRemove(CONTEXT, state.contextUri)
                 p[TRACK] = state.trackUri
                 p[POSITION] = state.positionMs
-                p.setOrRemove(TITLE, state.title)
-                p.setOrRemove(ARTIST, state.artist)
-                p.setOrRemove(ALBUM, state.album)
-                p.setOrRemove(ARTWORK, state.artworkUrl)
-                if (state.durationMs != null) p[DURATION] = state.durationMs else p.remove(DURATION)
+                if (!keepDetails) p.setDetails(state)
                 p[EPISODE] = state.isEpisode
                 p[SHUFFLE] = state.shuffle
                 p[SMART_SHUFFLE] = state.smartShuffle
@@ -320,6 +339,18 @@ class ResumeStore internal constructor(private val store: DataStore<Preferences>
         }
     }
 
+    /**
+     * Adds the details of [state] to the stored session if it is still that track and has none;
+     * its position and modes are left alone (a newer save may have changed them).
+     */
+    suspend fun addDetails(state: ResumeState) {
+        try {
+            store.edit { p -> if (p[TRACK] == state.trackUri && p[TITLE] == null) p.setDetails(state) }
+        } catch (e: IOException) {
+            Log.w(TAG, "Cannot save resume details", e)
+        }
+    }
+
     /** Forget everything (logout). */
     suspend fun clear() {
         try {
@@ -327,6 +358,14 @@ class ResumeStore internal constructor(private val store: DataStore<Preferences>
         } catch (e: IOException) {
             Log.w(TAG, "Cannot clear resume state", e)
         }
+    }
+
+    private fun androidx.datastore.preferences.core.MutablePreferences.setDetails(state: ResumeState) {
+        setOrRemove(TITLE, state.title)
+        setOrRemove(ARTIST, state.artist)
+        setOrRemove(ALBUM, state.album)
+        setOrRemove(ARTWORK, state.artworkUrl)
+        if (state.durationMs != null) this[DURATION] = state.durationMs else remove(DURATION)
     }
 
     private fun androidx.datastore.preferences.core.MutablePreferences.setOrRemove(

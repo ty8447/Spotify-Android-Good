@@ -33,7 +33,12 @@ const ON_PLATFORM_REPUTATION_TRAIT: i32 = 185;
 const DISPLAY_SEGMENTS: i32 = 38;
 
 /// Protobuf wire fields of a message: (field, varint value or bytes).
-pub(crate) fn fields(mut b: &[u8]) -> Vec<(u32, u64, &[u8])> {
+pub(crate) fn fields(b: &[u8]) -> Vec<(u32, u64, &[u8])> {
+    parse_fields(b).0
+}
+
+/// [`fields`], and whether all of `b` was read as a message (a string usually isn't one).
+pub(crate) fn parse_fields(mut b: &[u8]) -> (Vec<(u32, u64, &[u8])>, bool) {
     fn varint(b: &mut &[u8]) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
@@ -48,12 +53,12 @@ pub(crate) fn fields(mut b: &[u8]) -> Vec<(u32, u64, &[u8])> {
     }
     let mut out = Vec::new();
     while !b.is_empty() {
-        let Some(key) = varint(&mut b) else { break };
+        let Some(key) = varint(&mut b) else { return (out, false) };
         let (field, wire) = ((key >> 3) as u32, key & 7);
         match wire {
             0 => match varint(&mut b) {
                 Some(v) => out.push((field, v, &[][..])),
-                None => break,
+                None => return (out, false),
             },
             1 if b.len() >= 8 => {
                 let v = u64::from_le_bytes(b[..8].try_into().unwrap_or([0; 8]));
@@ -61,10 +66,10 @@ pub(crate) fn fields(mut b: &[u8]) -> Vec<(u32, u64, &[u8])> {
                 b = &b[8..];
             }
             2 => {
-                let Some(len) = varint(&mut b) else { break };
+                let Some(len) = varint(&mut b) else { return (out, false) };
                 let len = len as usize;
                 if len > b.len() {
-                    break;
+                    return (out, false);
                 }
                 out.push((field, len as u64, &b[..len]));
                 b = &b[len..];
@@ -73,10 +78,10 @@ pub(crate) fn fields(mut b: &[u8]) -> Vec<(u32, u64, &[u8])> {
                 out.push((field, u64::from(u32::from_le_bytes(b[..4].try_into().unwrap_or([0; 4]))), &b[..4]));
                 b = &b[4..];
             }
-            _ => break,
+            _ => return (out, false),
         }
     }
-    out
+    (out, true)
 }
 
 pub(crate) fn parse_rating(b: &[u8]) -> Value {

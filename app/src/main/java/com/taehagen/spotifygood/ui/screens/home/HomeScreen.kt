@@ -1,5 +1,6 @@
 package com.taehagen.spotifygood.ui.screens.home
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
@@ -35,8 +36,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -62,6 +68,7 @@ import com.taehagen.spotifygood.ui.navigation.LocalAppNavigator
 import com.taehagen.spotifygood.ui.navigation.Route
 import com.taehagen.spotifygood.ui.screens.library.BrowsePalette
 import com.taehagen.spotifygood.ui.screens.library.ChipRow
+import com.taehagen.spotifygood.ui.screens.library.ChipRowChip
 import com.taehagen.spotifygood.ui.screens.library.GradientTile
 import com.taehagen.spotifygood.ui.screens.library.SkeletonBlock
 import com.taehagen.spotifygood.ui.screens.library.StateBox
@@ -71,12 +78,22 @@ import com.taehagen.spotifygood.ui.screens.library.messageRes
 import com.taehagen.spotifygood.ui.screens.library.toActionTarget
 import com.taehagen.spotifygood.ui.screens.menu.LocalProfileMenu
 import com.taehagen.spotifygood.ui.screens.menu.UnreadProfileMenuButton
+import com.taehagen.spotifygood.ui.screens.wrapped.WrappedActions
+import com.taehagen.spotifygood.ui.screens.wrapped.WrappedHome
+import com.taehagen.spotifygood.ui.screens.wrapped.WrappedRainbow
+import com.taehagen.spotifygood.ui.screens.wrapped.WrappedStoriesDialog
+import com.taehagen.spotifygood.ui.screens.wrapped.WrappedTile
+import com.taehagen.spotifygood.ui.screens.wrapped.WrappedVideos
+import com.taehagen.spotifygood.ui.screens.wrapped.wrappedFeed
 
 @Composable
 fun HomeScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) {
     val viewModel = appViewModel { graph -> HomeViewModel(graph) }
     val state by viewModel.state.collectAsStateWithLifecycle()
     val navigator = LocalAppNavigator.current
+    val wrapped by viewModel.wrapped.collectAsStateWithLifecycle()
+    var wrappedChosen by rememberSaveable { mutableStateOf(false) }
+    val wrappedHome = wrapped.takeIf { wrappedChosen && !state.offline }
 
     Column(modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         HomeTopBar(
@@ -87,10 +104,17 @@ fun HomeScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) {
         )
         ChipRow(
             options = HomeFilter.entries,
-            selected = state.filter,
-            onSelect = viewModel::selectFilter,
+            selected = state.filter.takeIf { wrappedHome == null },
+            onSelect = { if (wrappedHome != null && it == state.filter) Unit else viewModel.selectFilter(it); wrappedChosen = false },
             label = { filterLabel(it) },
             modifier = Modifier.padding(bottom = 8.dp),
+            trailing = if (wrapped != null && !state.offline) {
+                {
+                    ChipRowChip("Wrapped", wrappedHome != null, BorderStroke(2.dp, Brush.horizontalGradient(WrappedRainbow))) { wrappedChosen = !wrappedChosen }
+                }
+            } else {
+                null
+            },
         )
         PullToRefreshBox(
             isRefreshing = state.isRefreshing,
@@ -99,6 +123,7 @@ fun HomeScreen(contentPadding: PaddingValues, modifier: Modifier = Modifier) {
         ) {
             val error = state.error
             when {
+                wrappedHome != null -> WrappedFeedList(wrappedHome, state, contentPadding, navigator)
                 state.isInitialLoading -> HomeSkeleton(contentPadding)
                 error != null -> StateBox {
                     ErrorState(
@@ -154,6 +179,29 @@ private fun HomeTopBar(greeting: Greeting, user: User?, onProfile: () -> Unit, o
             Icon(Icons.Rounded.Settings, contentDescription = stringResource(R.string.browse_settings))
         }
     }
+}
+
+/** Home with the Wrapped chip on. */
+@Composable
+private fun WrappedFeedList(home: WrappedHome, state: HomeUiState, contentPadding: PaddingValues, navigator: AppNavigator) {
+    var stories by rememberSaveable { mutableStateOf(false) }
+    var videos by remember { mutableStateOf<Pair<List<WrappedTile>, Int>?>(null) }
+    val actions = WrappedActions(
+        stories = { stories = true },
+        media = { navigator.open(it) },
+        actions = { ref -> ref.toActionTarget(state.user?.username)?.let(navigator::showActions) },
+        videos = { list, index -> videos = list to index },
+    )
+    LazyColumn(
+        contentPadding = contentPaddingWith(contentPadding),
+        verticalArrangement = Arrangement.spacedBy(20.dp),
+        modifier = Modifier.fillMaxSize(),
+    ) { wrappedFeed(home, actions) }
+    if (stories) {
+        val topSongs = home.sections.firstOrNull { it.kind == "shortcuts" }?.items?.firstNotNullOfOrNull { t -> t.media?.takeIf { it.name.startsWith("Your Top Songs") } }
+        WrappedStoriesDialog(topSongs, onOpen = { navigator.open(it) }) { stories = false }
+    }
+    videos?.let { (list, index) -> WrappedVideos(list, index) { videos = null } }
 }
 
 @Composable

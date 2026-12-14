@@ -1,10 +1,10 @@
 package com.taehagen.spotifygood.playback
 
 import androidx.datastore.core.DataStore
-import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.taehagen.spotifygood.model.PlaybackContext
@@ -13,32 +13,22 @@ import com.taehagen.spotifygood.model.PlaybackStatus
 import com.taehagen.spotifygood.model.PlaybackTrack
 import com.taehagen.spotifygood.model.RepeatMode
 import com.taehagen.spotifygood.model.TrackProvider
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
-import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.File
-import java.nio.file.Files
 
 class ResumeStoreTest {
-    private val dir: File = Files.createTempDirectory("resume-store").toFile()
-    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val dataStore: DataStore<Preferences> =
-        PreferenceDataStoreFactory.create(scope = scope, produceFile = { File(dir, "playback_resume.preferences_pb") })
-    private val store = ResumeStore(dataStore)
-
-    @After
-    fun tearDown() {
-        scope.cancel()
-        dir.deleteRecursively()
+    /** In memory: DataStore's file storage can't replace an existing file on a Windows JVM. */
+    private val dataStore = object : DataStore<Preferences> {
+        override val data = MutableStateFlow(emptyPreferences())
+        override suspend fun updateData(transform: suspend (t: Preferences) -> Preferences): Preferences =
+            transform(data.value).also { data.value = it }
     }
+    private val store = ResumeStore(dataStore)
 
     private val state = ResumeState(
         contextUri = "spotify:playlist:p",
@@ -66,6 +56,30 @@ class ResumeStoreTest {
         }
         store.clear()
         assertNull(store.read())
+    }
+
+    @Test
+    fun aSaveWithoutATitleKeepsTheDetailsOfTheSameTrack() = runBlocking {
+        store.save(state)
+        val bare = state.copy(title = null, artist = null, durationMs = null, positionMs = 70_000)
+        store.save(bare)
+        assertEquals(state.copy(positionMs = 70_000), store.read())
+        // Another track doesn't inherit them.
+        val other = bare.copy(trackUri = "spotify:track:other")
+        store.save(other)
+        assertEquals(other, store.read())
+    }
+
+    @Test
+    fun detailsAreAddedOnlyToTheSameUntitledTrack() = runBlocking {
+        val bare = state.copy(title = null, artist = null, durationMs = null)
+        store.save(bare.copy(positionMs = 70_000))
+        store.addDetails(state.copy(trackUri = "spotify:track:other"))
+        assertNull(store.read()?.title)
+        store.addDetails(state)
+        assertEquals(state.copy(positionMs = 70_000), store.read())
+        store.addDetails(state.copy(title = "Other"))
+        assertEquals("Song", store.read()?.title)
     }
 
     @Test

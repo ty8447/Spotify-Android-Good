@@ -17,6 +17,7 @@ import com.taehagen.spotifygood.ui.screens.library.attempt
 import com.taehagen.spotifygood.ui.screens.library.downloadedCollectionsFlow
 import com.taehagen.spotifygood.ui.screens.library.offlineFlow
 import com.taehagen.spotifygood.ui.screens.library.toBrowseError
+import com.taehagen.spotifygood.ui.screens.wrapped.WrappedHome
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -100,6 +101,18 @@ class HomeViewModel(private val graph: AppGraph) : ViewModel() {
     private val downloaded: Flow<List<DownloadedCollection>> = offline.flatMapLatest { isOffline ->
         if (isOffline) graph.downloadedCollectionsFlow() else flowOf(emptyList())
     }
+
+    /** Spotify Wrapped's feed while the account has one; null out of season, offline or until known. */
+    val wrapped: StateFlow<WrappedHome?> = combine(reload, offline, ::Pair)
+        .transformLatest { (_, isOffline) ->
+            if (isOffline) {
+                emit(null)
+            } else {
+                // A failed look keeps what was shown: the chip doesn't come and go with the network.
+                attempt { graph.catalog.wrappedHome() }.onSuccess { emit(it.takeIf { home -> home.eligible }) }
+            }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
     private val greeting: Flow<Greeting> = flow {
         while (true) {

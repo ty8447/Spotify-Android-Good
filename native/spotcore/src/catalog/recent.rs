@@ -147,7 +147,8 @@ pub(crate) async fn recently_played(session: &Session, limit: u32) -> AppResult<
     );
     let body = http::spc_get(session, &endpoint, Some(JSON)).await?;
     //log_recent_response("recently_played", limit, &body);
-    let uris = parse_contexts(&body)?;
+    // Liked Songs comes as a playlist: named as the collection, it is the same item everywhere.
+    let uris: Vec<String> = parse_contexts(&body)?.iter().map(|u| refs::canonical_collection(u, &user)).collect();
     //let parsed_count = uris.len();
     let resolved = refs::resolve(session, &uris).await;
     //log::info!("[recent-diagnostic] recently_played: parsed_count={parsed_count} resolved_count={}", resolved.len());
@@ -181,9 +182,12 @@ pub(crate) async fn history_rpc(args: Value) -> AppResult<Value> {
             .unwrap_or(0);
         let track = c.get("lastPlayedTrackUri").or_else(|| c.get("last_played_track_uri"))
             .and_then(Value::as_str).map(str::to_owned);
-        entries.push((uri.to_owned(), timestamp, track));
+        entries.push((refs::canonical_collection(uri, &user), timestamp, track));
     }
     entries.sort_by(|a, b| b.1.cmp(&a.1));
+    // Aliases of one collection are one context: its latest play.
+    let mut seen = std::collections::HashSet::new();
+    entries.retain(|e| seen.insert(e.0.clone()));
     let uris: Vec<String> = entries.iter().map(|e| e.0.clone()).collect();
     //let parsed_count = uris.len();
     let media = refs::resolve(&session, &uris).await;

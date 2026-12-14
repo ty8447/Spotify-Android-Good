@@ -10,6 +10,7 @@ import com.taehagen.spotifygood.model.Lyrics
 import com.taehagen.spotifygood.model.PlaybackSnapshot
 import com.taehagen.spotifygood.nativebridge.NativeErrorCode
 import com.taehagen.spotifygood.nativebridge.NativeException
+import com.taehagen.spotifygood.playback.ResumeState
 import com.taehagen.spotifygood.playback.SleepTimerState
 import com.taehagen.spotifygood.ui.screens.album.offlineFlow
 import kotlinx.coroutines.CancellationException
@@ -47,6 +48,9 @@ internal const val POSITION_TICK_MS = 500L
 internal const val LYRICS_TICK_MS = 200L
 internal const val CLOCK_TICK_MS = 1_000L
 private const val STOP_TIMEOUT_MS = 5_000L
+/** Lookups of the stored session's missing title, and the pause between them. */
+private const val DETAILS_ATTEMPTS = 3
+private const val DETAILS_RETRY_MS = 15_000L
 private const val PENDING_EDIT_TIMEOUT_MS = 4_000L
 /** Longest the placeholder shows LOADING after play (PlayerController's load timeout). */
 private const val RESUME_FEEDBACK_MS = 30_000L
@@ -116,21 +120,48 @@ internal class PlayerViewModel(graph: AppGraph) : ViewModel(), PlayerCommands {
     private val outputs = graph.outputs
     private val devices = graph.devices
     private val resumeStore = graph.resumeStore
+    private val catalog = graph.catalog
     private val downloads = graph.downloads
 
     /**
      * The last local session (ResumeStore) as a paused placeholder, while the engine has nothing
      * loaded: after a cold start, or once the engine stopped after idling. Re-read whenever the
      * snapshot loses its track; null once a real track arrives or after logout (the store is
-     * cleared then too). The engine's snapshot itself is never touched (service, sleep timer…).
+     * cleared then too). A session stored without its title (playback ended before it was known) is
+     * shown at once and completed when online. The engine's snapshot itself is never touched (service, sleep timer…).
      */
     private val resumePlaceholder: StateFlow<PlaybackSnapshot?> = combine(
         playback.snapshot.map(::wantsResumePlaceholder).distinctUntilChanged(),
         graph.engine.isLoggedIn,
     ) { wanted, loggedIn -> wanted && loggedIn }
         .distinctUntilChanged()
-        .transformLatest { wanted -> emit(if (wanted) resumeStore.read()?.toPlaceholderSnapshot() else null) }
+        .transformLatest { wanted ->
+            val last = if (wanted) resumeStore.read() else null
+            emit(last?.toPlaceholderSnapshot())
+            if (last == null || last.title != null) return@transformLatest
+            repeat(DETAILS_ATTEMPTS) { attempt ->
+                if (attempt > 0) delay(DETAILS_RETRY_MS)
+                graph.engine.isOnline.first { it }
+                val complete = lookUpDetails(last) ?: return@repeat
+                resumeStore.addDetails(complete)
+                emit(complete.toPlaceholderSnapshot())
+                return@transformLatest
+            }
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), null)
+
+    /** [last] with its title, artists and cover from the catalog; null when that failed. */
+    private suspend fun lookUpDetails(last: ResumeState): ResumeState? = try {
+        if (last.isEpisode || last.trackUri.startsWith("spotify:episode:")) {
+            catalog.episode(last.trackUri)?.let(last::withDetails)
+        } else {
+            catalog.tracks(listOf(last.trackUri)).firstOrNull()?.let(last::withDetails)
+        }?.takeIf { !it.title.isNullOrBlank() }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
 
     /** Play was tapped on the placeholder; LOADING until the session shows up (or fails). */
     private val resuming = MutableStateFlow(false)

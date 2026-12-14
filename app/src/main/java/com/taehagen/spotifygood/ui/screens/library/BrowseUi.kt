@@ -6,6 +6,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -176,19 +177,22 @@ internal fun <T> ChipRow(
     contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp),
     /** Chips shown selected before [options] (label to its tap, e.g. the library's chosen filters). */
     chosen: List<Pair<String, () -> Unit>> = emptyList(),
+    /** A chip of its own look after [options] (Home's Wrapped). */
+    trailing: (@Composable () -> Unit)? = null,
 ) {
     LazyRow(
         modifier = modifier,
         contentPadding = contentPadding,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(chosen.size, key = { "chosen:${chosen[it].first}" }) { ChipRowChip(chosen[it].first, true, chosen[it].second) }
+        items(chosen.size, key = { "chosen:${chosen[it].first}" }) { ChipRowChip(chosen[it].first, true, onClick = chosen[it].second) }
         items(options, key = { it.toString() }) { option -> ChipRowChip(label(option), option == selected) { onSelect(option) } }
+        if (trailing != null) item(key = "trailing") { trailing() }
     }
 }
 
 @Composable
-private fun ChipRowChip(text: String, isSelected: Boolean, onClick: () -> Unit) {
+internal fun ChipRowChip(text: String, isSelected: Boolean, border: BorderStroke? = null, onClick: () -> Unit) {
     FilterChip(
         selected = isSelected,
         onClick = onClick,
@@ -206,7 +210,7 @@ private fun ChipRowChip(text: String, isSelected: Boolean, onClick: () -> Unit) 
             selectedLabelColor = MaterialTheme.colorScheme.onPrimary,
             selectedLeadingIconColor = MaterialTheme.colorScheme.onPrimary,
         ),
-        border = null,
+        border = border,
     )
 }
 

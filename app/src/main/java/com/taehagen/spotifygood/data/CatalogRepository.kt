@@ -129,6 +129,10 @@ class CatalogRepository(
     /** The last (up to 50) songs played, newest first, each with when and where it played. */
     suspend fun playHistory(): List<PlayedTrack> = rpc.callOffMain<PlayHistoryResult>("catalog.playHistory").items
 
+    /** Spotify Wrapped's part of Home; not eligible out of season. */
+    suspend fun wrappedHome(): com.taehagen.spotifygood.ui.screens.wrapped.WrappedHome =
+        rpc.callOffMain("catalog.wrappedHome", rpcArgs { put("timeZone", java.util.TimeZone.getDefault().id) })
+
     /** A page of Spotify's own Recents page (the official app's list), newest first. */
     suspend fun recents(offset: Int = 0): RecentsPage =
         rpc.callOffMain("catalog.recents", rpcArgs { put("offset", offset); put("limit", 50) })

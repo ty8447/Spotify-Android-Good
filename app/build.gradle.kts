@@ -253,6 +253,8 @@ dependencies {
     // Coil 3 does not decode animated GIF frames without this artifact.
     // Keep the GIF decoder version aligned to the existing Coil version catalog.
     implementation("io.coil-kt.coil3:coil-gif:${libs.versions.coil.get()}")
+    // Spotify Wrapped's animations are Rive files (official open-source runtime, Maven Central).
+    implementation("app.rive:rive-android:11.17.2")
     implementation(libs.okhttp)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.kotlinx.coroutines.android)

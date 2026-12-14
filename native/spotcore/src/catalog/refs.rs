@@ -78,6 +78,22 @@ pub(crate) fn episode_media(e: &crate::models::Episode) -> MediaRef {
     }
 }
 
+/// The fixed playlists Spotify lists the user's own Liked Songs and Your Episodes as, e.g. in
+/// recently played (its client treats these ids as the collections, whoever is logged in).
+const LIKED_SONGS_PLAYLIST: &str = "spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ";
+const YOUR_EPISODES_PLAYLIST: &str = "spotify:playlist:37i9dQZF1FgnTBfUlzkeKt";
+
+/// The one URI of the user's collections for any of their aliases (the playlists above,
+/// `spotify:collection:…`); other URIs unchanged.
+pub(crate) fn canonical_collection(uri: &str, user: &str) -> String {
+    match uri {
+        _ if user.is_empty() => uri.to_string(),
+        LIKED_SONGS_PLAYLIST | "spotify:collection" | "spotify:collection:tracks" => format!("spotify:user:{user}:collection"),
+        YOUR_EPISODES_PLAYLIST | "spotify:collection:your-episodes" => format!("spotify:user:{user}:collection:your-episodes"),
+        _ => uri.to_string(),
+    }
+}
+
 /// `spotify:user:<u>:collection` (Liked Songs) and `…:collection:your-episodes`.
 pub(crate) fn collection_media(uri: &str) -> Option<MediaRef> {
     let parts: Vec<&str> = uri.split(':').collect();
@@ -166,6 +182,19 @@ mod tests {
         assert_eq!(collection_media("spotify:user:alice:collection:your-episodes").unwrap().name, "Your Episodes");
         assert!(collection_media("spotify:user:alice:collection:artist:x").is_none());
         assert!(collection_media("spotify:station:artist:x").is_none());
+    }
+
+    #[test]
+    fn collection_aliases_are_one_uri() {
+        for alias in ["spotify:playlist:37i9dQZF1F5p3rmiWPIYgZ", "spotify:collection:tracks", "spotify:user:alice:collection"] {
+            let uri = canonical_collection(alias, "alice");
+            assert_eq!(uri, "spotify:user:alice:collection");
+            assert_eq!(collection_media(&uri).unwrap().name, "Liked Songs");
+        }
+        let episodes = canonical_collection("spotify:playlist:37i9dQZF1FgnTBfUlzkeKt", "alice");
+        assert_eq!(collection_media(&episodes).unwrap().name, "Your Episodes");
+        // A playlist someone made, whatever its name, stays a playlist.
+        assert_eq!(canonical_collection("spotify:playlist:282bi4LhJivzoIhbra8mRl", "alice"), "spotify:playlist:282bi4LhJivzoIhbra8mRl");
     }
 
     #[test]

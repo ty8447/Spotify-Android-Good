@@ -68,6 +68,16 @@ class ResumeSaverTest {
     }
 
     @Test
+    fun aTitleThatArrivesAfterTheTrackIsSavedEvenWhilePaused() = runTest {
+        val paused = playing().copy(status = PlaybackStatus.PAUSED)
+        val run = Run(this, paused, loggedIn = true, interval, base)
+        assertEquals(listOf<String?>(null), run.saves().map { it.title })
+        run.snapshots.value = paused.copy(track = paused.track?.copy(name = "Song"))
+        runCurrent()
+        assertEquals(listOf(null, "Song"), run.saves().map { it.title })
+    }
+
+    @Test
     fun theStoredSessionFreezesWhenNothingIsActiveAnyMore() = runTest {
         // The engine's reset / the Spirc letting go with nothing else active.
         val run = Run(this, playing(), loggedIn = true, interval, base)

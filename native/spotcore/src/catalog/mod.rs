@@ -51,6 +51,7 @@ mod social;
 mod stickers;
 pub(crate) mod user;
 mod util;
+mod wrapped;
 
 use crate::engine;
 use crate::error::{AppError, AppResult, ErrorCode};
@@ -151,6 +152,9 @@ pub async fn handle(method: &str, args: Value) -> AppResult<Value> {
         "catalog.blockedUsers" => social::blocked_users(args).await,
         "catalog.setBlocked" => social::set_blocked(args).await,
         "catalog.home" => home::rpc(args).await,
+        "catalog.wrappedHome" => wrapped::home(args).await,
+        "catalog.wrappedStories" => wrapped::stories(args).await,
+        "catalog.wrappedVideo" => wrapped::play_video(args).await,
         "catalog.lyrics" => lyrics::lyrics(args).await,
         "catalog.radio" => radio::rpc(args).await,
         "catalog.recentlyPlayed" => recent::rpc(args).await,

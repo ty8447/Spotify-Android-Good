@@ -67,13 +67,17 @@ pub(crate) async fn video(args: Value) -> AppResult<Value> {
     }
     let a: Uri = parse_args(args)?;
     let Some(id) = source(&a.uri).await? else { return Ok(json!({})) };
-    let session = engine::session()?;
+    log::info!("video: {} has a video", a.uri.split(':').nth(1).unwrap_or_default());
+    playable(&engine::session()?, &id).await
+}
+
+/// How the app plays the HLS source `id`: `{manifestUrl, licenseUrl, headers}`.
+pub(crate) async fn playable(session: &librespot_core::Session, id: &str) -> AppResult<Value> {
     let token = session.login5().auth_token().await.map_err(|e| AppError::unavailable(format!("token: {e}")))?;
     let mut headers = json!({ "Authorization": format!("{} {}", token.token_type, token.access_token) });
     if let Ok(ct) = session.spclient().client_token().await {
         headers["client-token"] = json!(ct);
     }
-    log::info!("video: {} has a video", a.uri.split(':').nth(1).unwrap_or_default());
     Ok(json!({
         "manifestUrl": format!("{SPCLIENT}/manifests/v9/hls/sources/{id}/master.m3u8?supports_drm&gzip&filetype=mp4"),
         "licenseUrl": format!("{SPCLIENT}/widevine-license/v1/video/license"),

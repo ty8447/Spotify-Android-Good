@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
-const FEED_PATH: &str = "/watch-feed-view/v1/feed";
+pub(crate) const FEED_PATH: &str = "/watch-feed-view/v1/feed";
 const PAGE: u64 = 10;
 
 #[derive(Serialize, Default, Debug, PartialEq)]
@@ -50,13 +50,14 @@ fn put_varint(out: &mut Vec<u8>, mut v: u64) {
     out.push(v as u8);
 }
 
-fn put_bytes(out: &mut Vec<u8>, field: u64, b: &[u8]) {
+pub(crate) fn put_bytes(out: &mut Vec<u8>, field: u64, b: &[u8]) {
     put_varint(out, field << 3 | 2);
     put_varint(out, b.len() as u64);
     out.extend_from_slice(b);
 }
 
-fn request(feed: &str, entity: Option<&str>, params: &BTreeMap<String, String>, offset: u64) -> Vec<u8> {
+/// The request for `limit` items of `feed` from `offset`.
+pub(crate) fn request(feed: &str, entity: Option<&str>, params: &BTreeMap<String, String>, offset: u64, limit: u64) -> Vec<u8> {
     let mut b = Vec::new();
     put_bytes(&mut b, 1, feed.as_bytes());
     if let Some(e) = entity.filter(|e| !e.is_empty()) {
@@ -72,7 +73,7 @@ fn request(feed: &str, entity: Option<&str>, params: &BTreeMap<String, String>, 
     put_varint(&mut page, 1 << 3);
     put_varint(&mut page, offset);
     put_varint(&mut page, 2 << 3);
-    put_varint(&mut page, PAGE);
+    put_varint(&mut page, limit);
     put_bytes(&mut b, 101, &page);
     b
 }
@@ -190,7 +191,7 @@ pub(crate) async fn watch_feed(args: Value) -> AppResult<Value> {
         return Err(AppError::invalid("Invalid feed"));
     }
     let session = engine::session()?;
-    let body = request(&a.feed_id, a.entity_id.as_deref(), &a.params, a.offset);
+    let body = request(&a.feed_id, a.entity_id.as_deref(), &a.params, a.offset, PAGE);
     let raw = http::spc_post_idempotent(&session, FEED_PATH, http::PROTOBUF, http::PROTOBUF, &body)
         .await
         .map_err(|e| AppError::unavailable(format!("Clips aren't available: {}", e.status.map_or("network error".into(), |s| format!("HTTP {s}")))))?;
@@ -238,7 +239,7 @@ mod tests {
         assert_eq!(i.image.as_deref(), Some("https://i.scdn.co/image/xyz"));
         assert!(types.contains("VideoContent") && types.contains("StorytellingDefaultLayout"));
         // The request carries the feed, entity, parameters and page.
-        let r = request("related-clips", Some("spotify:show:x"), &BTreeMap::from([("k".into(), "v".into())]), 10);
+        let r = request("related-clips", Some("spotify:show:x"), &BTreeMap::from([("k".into(), "v".into())]), 10, PAGE);
         let f = fields(&r);
         assert_eq!(f.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1, 2, 99, 101]);
     }
