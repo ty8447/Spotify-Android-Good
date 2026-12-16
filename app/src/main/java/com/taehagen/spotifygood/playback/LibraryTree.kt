@@ -749,8 +749,9 @@ internal class LibraryTree(context: Context, private val graph: AppGraph) {
      * come first, by name ([VoiceMatch]), honoring the focus and the names the assistant split
      * out ([VoiceRequest.names]): the downloaded ones and Liked Songs, then (online) Library's
      * playlists, albums, artists and podcasts. The same or loosely the same name wins over the
-     * catalog's search (the user's own, maybe private, "Road Trip" over a stranger's), a name
-     * that only starts so when the search has nothing. Offline only the downloads count: their
+     * catalog's search (the user's own, maybe private, "Road Trip" over a stranger's), and so
+     * does a name that starts with a request of two or more words ([VoiceMatch.beatsSearch]);
+     * a one-word start only when the search has nothing. Offline only the downloads count: their
      * collections, then the downloaded songs and episodes by title, artist, album or show.
      */
     private suspend fun resolveVoiceQuery(request: VoiceRequest): List<MediaItem> {
@@ -759,7 +760,7 @@ internal class LibraryTree(context: Context, private val graph: AppGraph) {
         val kinds = request.kinds
         val named = request.names
         val local = if (kinds.any { it != VoiceMatch.Kind.SONG }) ownCollection(query, kinds, named, offline) else null
-        if (local != null && local.strength >= VoiceMatch.Strength.LOOSE) local.candidate.value()?.let { return listOf(it) }
+        if (local != null && VoiceMatch.beatsSearch(query, local.strength)) local.candidate.value()?.let { return listOf(it) }
         if (!offline) {
             val found = try {
                 catalogVoiceQuery(request.text, request.catalogFocus)

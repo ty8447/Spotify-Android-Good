@@ -1181,7 +1181,7 @@ class PlaybackService : MediaLibraryService() {
                 // Media3's generic voice-search media item may have an empty query and only hints.
                 val voice = VoiceRequest.of(query.orEmpty(), extras)
                 DiagnosticLogs.record(DiagnosticLogs.Level.INFO, "voice", "request_received",
-                    "query=${!query.isNullOrBlank()},hints=$hasMediaHints,kind=${voice.kinds.firstOrNull()?.name ?: "ANY"}")
+                    "query=${!query.isNullOrBlank()},hints=$hasMediaHints,kind=${voice.kinds.singleOrNull()?.name ?: "ANY"}")
                 // "Play X" right after a cold start: search needs the session (NOT_CONNECTED
                 // otherwise); ensurePlaybackHolder above lets an idle-stopped one start.
                 when (val outcome = VoiceEntry.resolve(voice, tree::isOffline, coordinator.environment::awaitSessionStart, tree::resolveVoice)) {

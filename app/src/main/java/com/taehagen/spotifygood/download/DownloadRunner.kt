@@ -632,6 +632,9 @@ internal class DownloadRunner(
 
         /** The run ended ([RunOutcome.PAUSED]) to wait for Spotify's audio-key limit ([keyPause]). */
         var endedForKeyLimit = false
+
+        /** When [showProgress] last updated the notification (elapsed realtime; 0: not yet). */
+        var progressShownAt = 0L
         val processed get() = completed + failed
     }
 
@@ -659,6 +662,17 @@ internal class DownloadRunner(
         }
     }
 
+    /**
+     * The run's progress notification, at most once per [UI_THROTTLE_MS]: small songs finish several
+     * times a second, and Android drops an app's updates past about five a second.
+     */
+    private suspend fun showProgress(host: DownloadHost, stats: RunStats, title: String?, total: Int, fraction: Float) {
+        val now = SystemClock.elapsedRealtime()
+        if (stats.progressShownAt != 0L && now - stats.progressShownAt < UI_THROTTLE_MS) return
+        stats.progressShownAt = now
+        host.updateNotification(notifications.progress(title, stats.processed, total, fraction))
+    }
+
     private suspend fun downloadItem(item: DownloadEntity, root: File, host: DownloadHost, stats: RunStats): ItemResult = coroutineScope {
         val quality = settings.awaitLoaded().downloadQuality.kbps
         // Removed since it was picked: nothing to download.
@@ -672,7 +686,7 @@ internal class DownloadRunner(
         val total = stats.processed + pendingNow
         host.reportEstimated(hostedBytes + stats.transferredBytes + DownloadRules.estimateBytes(pendingNow, quality))
         _activity.value = DownloadActivity(running = true, currentUri = item.uri, remaining = total - stats.processed)
-        host.updateNotification(notifications.progress(title, stats.processed, total, 0f))
+        showProgress(host, stats, title, total, 0f)
         val progress = launch(start = CoroutineStart.UNDISPATCHED) {
             trackProgress(item.uri, title, total, host, stats, diagnosticId)
         }
@@ -830,7 +844,7 @@ internal class DownloadRunner(
                     remaining = total - stats.processed,
                 )
                 val fraction = if (p.totalBytes > 0) p.bytes.toFloat() / p.totalBytes else 0f
-                host.updateNotification(notifications.progress(title, stats.processed, total, fraction))
+                showProgress(host, stats, title, total, fraction)
                 host.reportTransferred(hostedBytes + stats.transferredBytes + p.bytes)
             }
         }

@@ -970,6 +970,11 @@ fn track_playable(msg: &pm::Track, ctx: &Ctx) -> bool {
     if msg.has_duration() && msg.duration() <= 0 && msg.alternative.iter().all(|a| a.duration() <= 0) {
         return false;
     }
+    // No files and no other version: withdrawn, whatever its restrictions say (Spotify grays it out
+    // as country restricted). The player and the downloader find nothing to load either.
+    if msg.file.is_empty() && msg.alternative.is_empty() {
+        return false;
+    }
     if available(&msg.availability, ctx) && allowed(&msg.restriction, ctx) {
         return true;
     }
@@ -1208,6 +1213,7 @@ pub(crate) mod tests {
         t.set_popularity(77);
         t.set_explicit(false);
         t.set_has_lyrics(true);
+        t.file.push(pm::AudioFile::new());
         let mut artist = pm::Artist::new();
         artist.set_gid(gid("0gxyHStUsqpMadRV0Di1Qt"));
         artist.set_name("Rick Astley".into());
@@ -1266,6 +1272,13 @@ pub(crate) mod tests {
         alt.set_gid(gid("7GhIk7Il098yCjg4BQjzvb"));
         msg.alternative.push(alt);
         assert!(convert_track(&msg, "spotify:track:4uLU6hMCjMI75M1A2tKUQC", &c).unwrap().playable);
+        // Withdrawn: no files and no other version, though nothing restricts it.
+        let mut msg = sample_track();
+        msg.file.clear();
+        msg.restriction.clear();
+        assert!(!convert_track(&msg, "spotify:track:x", &c).unwrap().playable);
+        msg.alternative.push(pm::Track::new());
+        assert!(convert_track(&msg, "spotify:track:x", &c).unwrap().playable);
         // Forbidden list with an odd length never panics.
         let mut msg = sample_track();
         msg.restriction[0].country_restriction =

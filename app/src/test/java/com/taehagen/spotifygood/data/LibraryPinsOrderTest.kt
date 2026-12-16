@@ -43,6 +43,31 @@ class LibraryPinsOrderTest {
         assertEquals(a, libraryPinFromUri(a.id, listOf(a)))
     }
 
+    @Test fun aPinnedFolderIsTheSameInTheLibraryAndTheAccount() {
+        val library = "spotify:user:someone:folder:7138b636f5948a9f"
+        val account = "spotify:folder:7138b636f5948a9f"
+        assertEquals(library, libraryPinUri(account, "someone"))
+        assertEquals(library, libraryPinUri(library, "someone"))
+        assertEquals(account, accountPinUri(library))
+        assertEquals(account, accountPinUri(account))
+        listOf("spotify:collection", "spotify:playlist:xyz", "folder:local").forEach {
+            assertEquals(it, libraryPinUri(it, "someone"))
+            assertEquals(it, accountPinUri(it))
+        }
+    }
+
+    @Test fun aPinTheAccountNeverTakesIsGivenUp() {
+        val folder = PinPendingWrite("spotify:user:someone:folder:x", pinned = true)
+        val unpinned = PinPendingWrite("spotify:album:two", pinned = false)
+        assertEquals(emptyList<PinPendingWrite>(), pinWritesLeft(listOf(folder, unpinned), setOf(folder.uri)))
+        var left = listOf(folder)
+        repeat(PIN_WRITE_ATTEMPTS - 1) {
+            left = pinWritesLeft(left, emptySet())
+            assertEquals(1, left.size)
+        }
+        assertEquals(emptyList<PinPendingWrite>(), pinWritesLeft(left, emptySet()))
+    }
+
     @Test fun likedSongsAliasesShareOneLibraryCard() {
         assertEquals(true, libraryPinFromUri("spotify:user:someone:collection").isLikedSongsPin())
         assertEquals(true, libraryPinFromUri("spotify:collection:tracks").isLikedSongsPin())

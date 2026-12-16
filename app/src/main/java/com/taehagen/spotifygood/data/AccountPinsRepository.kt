@@ -74,8 +74,9 @@ class AccountPinsRepository(
         scope.launch { online.filter { it }.collect { refresh() } }
         scope.launch { changes.debounce(450).collect { refresh() } }
         // Native collection pushes are quickest; some Desktop clients do not emit them.
+        // Through [changes]: our own writes are pushed back too, and many pushes are one sync.
         scope.launch { pushes.filterIsInstance<CollectionChangedPush>()
-            .filter { it.set == "ylpin" }.collect { refresh() } }
+            .filter { it.set == "ylpin" }.collect { changes.tryEmit(Unit) } }
         // Foreground-only fallback ensures Desktop changes arrive without pulling to refresh.
         scope.launch {
             combine(online, foreground) { connected, visible -> connected && visible }
@@ -121,8 +122,10 @@ class AccountPinsRepository(
 
     fun requestRefresh() { scope.launch { refresh() } }
 
-    private suspend fun readRemote(): List<AccountPinEntry> =
-        rpc.callOffMain<AccountPinsResult>("library.pins").items.distinctBy { it.uri }
+    /** The account's pins, with the uris the library uses ([libraryPinUri]). */
+    private suspend fun readRemote(username: String): List<AccountPinEntry> =
+        rpc.callOffMain<AccountPinsResult>("library.pins").items
+            .map { it.copy(uri = libraryPinUri(it.uri, username)) }.distinctBy { it.uri }
 
     /** Reconciles pending local edits before replacing the local cache with a full server read. */
     suspend fun refresh(): Unit = lock.withLock {
@@ -130,7 +133,7 @@ class AccountPinsRepository(
         if (!online.value) return@withLock
         val started = revision.get()
         try {
-            var remote = readRemote()
+            var remote = readRemote(username)
             val local = store.read(username)
             val pending = store.pending(username)
             val initial = !store.hasSynced(username)
@@ -140,7 +143,7 @@ class AccountPinsRepository(
                 for (pin in local) {
                     if (pin.id.startsWith("spotify:") && known.add(pin.id) && pending.none { it.uri == pin.id && !it.pinned }) {
                         rpc.callUnitOffMain("library.pinSet", rpcArgs {
-                            put("uri", pin.id)
+                            put("uri", accountPinUri(pin.id))
                             put("pinned", true)
                         })
                     }
@@ -153,16 +156,14 @@ class AccountPinsRepository(
             }
             for (edit in pending) {
                 rpc.callUnitOffMain("library.pinSet", rpcArgs {
-                    put("uri", edit.uri)
+                    put("uri", accountPinUri(edit.uri))
                     put("pinned", edit.pinned)
                 })
             }
-            if (initial || pending.isNotEmpty()) remote = readRemote()
-            for (edit in pending) {
-                check(remote.any { it.uri == edit.uri } == edit.pinned) {
-                    "pin write has not appeared in the account collection yet"
-                }
-            }
+            if (initial || pending.isNotEmpty()) remote = readRemote(username)
+            val left = pinWritesLeft(pending, remote.mapTo(HashSet()) { it.uri })
+            if (pending.isNotEmpty() && revision.get() == started) store.setPending(username, left)
+            check(left.isEmpty()) { "pin write has not appeared in the account collection yet" }
             if (store.reorderQueued(username)) {
                 val base = store.reorderBase(username)
                 val serverOrder = remote.map { it.uri }
@@ -182,8 +183,8 @@ class AccountPinsRepository(
                             changes.tryEmit(Unit)
                             return@withLock
                         }
-                        rpc.callUnitOffMain("library.pinReorder", rpcArgs { putStrings("uris", requested) })
-                        remote = readRemote()
+                        rpc.callUnitOffMain("library.pinReorder", rpcArgs { putStrings("uris", requested.map(::accountPinUri)) })
+                        remote = readRemote(username)
                         check(remote.map { it.uri } == requested) {
                             "pin order has not appeared in the account collection yet"
                         }

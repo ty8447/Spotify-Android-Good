@@ -208,17 +208,21 @@ fun MainScaffold(shell: ShellViewModel, modifier: Modifier = Modifier) {
     LaunchedEffect(graph.rpc, messageAccount, networkAvailable, offlineMode) {
         JamGlobalState.session = null
         if (messageAccount.isNullOrBlank() || !networkAvailable || offlineMode) return@LaunchedEffect
-        while (true) {
-            try {
-                val status = graph.rpc.call<JamServiceStatus>(
-                    "catalog.jamServiceStatus", buildJsonObject {})
-                JamGlobalState.acceptServerRead(status.current)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (_: Exception) {
-                // Keep the last verified state while connectivity is transiently unavailable.
+        // Only while the app is on screen (nothing else shows it), and not while reconnecting.
+        videoLifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            while (true) {
+                graph.engine.isOnline.first { it }
+                try {
+                    val status = graph.rpc.call<JamServiceStatus>(
+                        "catalog.jamServiceStatus", buildJsonObject {})
+                    JamGlobalState.acceptServerRead(status.current)
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    // Keep the last verified state while connectivity is transiently unavailable.
+                }
+                delay(15_000L)
             }
-            delay(15_000L)
         }
     }
     val unreadLifecycle = LocalLifecycleOwner.current.lifecycle

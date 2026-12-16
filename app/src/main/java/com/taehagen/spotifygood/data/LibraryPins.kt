@@ -48,9 +48,38 @@ fun libraryPinFromUri(uri: String, cached: List<LibraryPin> = emptyList()): Libr
     return LibraryPin(kind, uri, if (kind == "LIKED_SONGS") "Liked Songs" else uri)
 }
 
-/** A pending edit survives process death and reconnects; a write is not presumed successful. */
+/**
+ * A pending edit survives process death and reconnects; a write is not presumed successful.
+ * [unconfirmed]: how many syncs sent it without it showing up in the account's pins.
+ */
 @Serializable
-data class PinPendingWrite(val uri: String, val pinned: Boolean)
+data class PinPendingWrite(val uri: String, val pinned: Boolean, val unconfirmed: Int = 0)
+
+private const val FOLDER_PART = ":folder:"
+
+/**
+ * A pin's uri as the library lists the item: a folder is `spotify:user:<user>:folder:<id>` there,
+ * while the account's pins hold it as `spotify:folder:<id>` ([accountPinUri]). Pins are kept and
+ * compared in this form, so a pinned folder is recognized in both.
+ */
+fun libraryPinUri(uri: String, username: String): String =
+    if (uri.startsWith("spotify:") && FOLDER_PART in uri) "spotify:user:$username:folder:${uri.substringAfterLast(FOLDER_PART)}" else uri
+
+/** A pin's uri as Spotify's account pins hold it; see [libraryPinUri]. */
+fun accountPinUri(uri: String): String =
+    if (uri.startsWith("spotify:") && FOLDER_PART in uri) "spotify:folder:${uri.substringAfterLast(FOLDER_PART)}" else uri
+
+/**
+ * [pending] after a sync that sent it and then read [serverUris]: what still has to be sent.
+ * Confirmed edits leave; one the account never takes is given up after [PIN_WRITE_ATTEMPTS] syncs
+ * (the account wins), instead of being sent at every sync for good.
+ */
+internal fun pinWritesLeft(pending: List<PinPendingWrite>, serverUris: Set<String>): List<PinPendingWrite> =
+    pending.filter { (it.uri in serverUris) != it.pinned }
+        .map { it.copy(unconfirmed = it.unconfirmed + 1) }
+        .filter { it.unconfirmed < PIN_WRITE_ATTEMPTS }
+
+internal const val PIN_WRITE_ATTEMPTS = 5
 
 /** These URI aliases all navigate to the single built-in Liked Songs collection. */
 fun LibraryPin.isLikedSongsPin(): Boolean = kind == "LIKED_SONGS" ||
@@ -74,6 +103,7 @@ class LibraryPins(context: Context) {
         val raw = prefs.getString(key(username), null) ?: return emptyList()
         return runCatching { json.decodeFromString(codec, raw) }.getOrDefault(emptyList())
             .filter { it.id.isNotBlank() && it.name.isNotBlank() }
+            .map { it.copy(id = libraryPinUri(it.id, username)) }
             .distinctBy { it.kind to it.id }.take(MAX_PINS)
     }
 
@@ -104,11 +134,15 @@ class LibraryPins(context: Context) {
     @Synchronized fun pending(username: String): List<PinPendingWrite> {
         val raw = prefs.getString("pending:" + key(username), null) ?: return emptyList()
         return runCatching { json.decodeFromString(ListSerializer(PinPendingWrite.serializer()), raw) }.getOrDefault(emptyList())
+            .map { it.copy(uri = libraryPinUri(it.uri, username)) }
     }
 
     @Synchronized fun queue(username: String, uri: String, pinned: Boolean) {
         val old = pending(username).filterNot { it.uri == uri }
-        val next = old + PinPendingWrite(uri, pinned)
+        setPending(username, old + PinPendingWrite(uri, pinned))
+    }
+
+    @Synchronized fun setPending(username: String, next: List<PinPendingWrite>) {
         prefs.edit().putString("pending:" + key(username), json.encodeToString(ListSerializer(PinPendingWrite.serializer()), next)).apply()
     }
 
@@ -116,7 +150,7 @@ class LibraryPins(context: Context) {
 
     /** Order observed on the server *before* the user's first unsent reorder. */
     @Synchronized fun reorderBase(username: String): List<String>? =
-        decodeOrder(prefs.getString("reorderBase:" + key(username), null))
+        decodeOrder(prefs.getString("reorderBase:" + key(username), null))?.map { libraryPinUri(it, username) }
 
     @Synchronized fun markReorder(username: String) {
         val k = key(username)

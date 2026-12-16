@@ -24,8 +24,8 @@ class VoiceRequestTest {
         assertEquals(mapOf(Kind.PLAYLIST to "Road Trip"), request.names)
         assertEquals(setOf(Kind.PLAYLIST), request.kinds)
         assertFalse(request.isBlank)
-        // The raw query goes to the catalog; without one, the name given for the focus.
-        assertEquals("play my road trip playlist", request.text)
+        // The name given for the focus goes to the catalog, with or without the raw query.
+        assertEquals("Road Trip", request.text)
         assertEquals("Road Trip", request.copy(query = "").text)
         // "Play something".
         assertTrue(VoiceRequest.of(null, null, null, null, null, null).isBlank)

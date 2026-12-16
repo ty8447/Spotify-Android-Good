@@ -71,6 +71,18 @@ internal object VoiceMatch {
         return " ${normalize(name)} ".contains(" $qc")
     }
 
+    /**
+     * Whether the user's own collection matched with [strength] plays before the catalog's search
+     * for [query]: the same or loosely the same name always; a name that only starts with the
+     * request when it says at least two words ("chill electric guitar" for "Chill Electric Guitar
+     * Instrumentals"), since the assistant drops "playlist" / "album" and a single common word
+     * ("chill") more likely means the catalog's song.
+     */
+    fun beatsSearch(query: String, strength: Strength): Boolean = when (strength) {
+        Strength.EXACT, Strength.LOOSE -> true
+        Strength.PREFIX -> core(query).split(' ').count { it.isNotEmpty() } >= MIN_PREFIX_WORDS
+    }
+
     data class Candidate<T>(val name: String, val kind: Kind, val value: T)
 
     data class Match<T>(val candidate: Candidate<T>, val strength: Strength)
@@ -95,4 +107,5 @@ internal object VoiceMatch {
     private val NON_WORD = Regex("[^\\p{L}\\p{N}]+")
     private val NOISE = setOf("my", "the", "a", "playlist", "album", "podcast", "show")
     private const val MIN_PREFIX = 3
+    private const val MIN_PREFIX_WORDS = 2
 }

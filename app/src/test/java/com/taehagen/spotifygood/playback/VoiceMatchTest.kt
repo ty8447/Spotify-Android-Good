@@ -67,4 +67,17 @@ class VoiceMatchTest {
         assertFalse(VoiceMatch.mentions("oad", "Road Trip"))
         assertFalse(VoiceMatch.mentions("", "Road Trip"))
     }
+
+    @Test
+    fun theUsersOwnNameBeatsTheSearchWhenTheRequestSaysEnough() {
+        val name = "Chill Electric Guitar Instrumentals"
+        val guitar = VoiceMatch.strength("chill electric guitar", name)
+        assertEquals(Strength.PREFIX, guitar)
+        assertTrue(VoiceMatch.beatsSearch("chill electric guitar", guitar!!))
+        // One word ("chill", what Gemini leaves of "my chill playlist") is left to the search.
+        assertFalse(VoiceMatch.beatsSearch("chill", Strength.PREFIX))
+        assertFalse(VoiceMatch.beatsSearch("my chill playlist", Strength.PREFIX))
+        assertTrue(VoiceMatch.beatsSearch("chill", Strength.EXACT))
+        assertTrue(VoiceMatch.beatsSearch("my chill", Strength.LOOSE))
+    }
 }
